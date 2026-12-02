@@ -13,6 +13,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed
+
+- **ZFS pools read as nearly empty**: a pool whose data lives in child
+  datasets (for example everything under `tank/wap`, nothing in `tank`
+  itself) showed only the top dataset's own data, such as 1 MB of 39 TB. A ZFS
+  pool is now sized as a whole: from `zfs get used,available <pool>` when the
+  `zfs` command is there (the same figures as `zfs list`, snapshots
+  included), otherwise by adding up its mounted datasets plus the free space
+  they share. Other filesystems are unchanged.
+
 ## [1.3.3] - 2026-11-28
 
 Runs against any current panel (still protocol version 4). The host TCP/UDP

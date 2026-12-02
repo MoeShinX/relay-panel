@@ -137,8 +137,7 @@ fn is_listed(e: &MountEntry) -> bool {
 /// space, so they are compared by pool.
 fn disk_key(e: &MountEntry) -> String {
     if e.fs_type == "zfs" {
-        let pool = e.source.split('/').next().unwrap_or(&e.source);
-        return format!("zfs:{pool}");
+        return format!("zfs:{}", zfs_pool_of(&e.source));
     }
     if e.source.starts_with('/') {
         return format!("src:{}", e.source);
@@ -152,34 +151,122 @@ fn disk_key(e: &MountEntry) -> String {
 ///
 /// Only what is visible counts: when something is mounted over a path that
 /// already had a mount, the older one is hidden and ignored.
-pub fn select_disk_mounts(
+#[cfg(test)]
+fn select_disk_mounts(
+    entries: &[MountEntry],
+    usable: impl FnMut(&MountEntry) -> bool,
+) -> Vec<MountEntry> {
+    disk_groups(entries, usable)
+        .into_iter()
+        .map(|g| g.shown)
+        .collect()
+}
+
+/// One disk: the mount it is shown as, and every visible, usable mount of it
+/// (the shown one included).
+struct DiskGroup {
+    shown: MountEntry,
+    members: Vec<MountEntry>,
+}
+
+/// [`select_disk_mounts`], keeping each disk's other mounts as well: a ZFS
+/// pool's size is the sum of its datasets (see [`zfs_pool_usage`]).
+fn disk_groups(
     entries: &[MountEntry],
     mut usable: impl FnMut(&MountEntry) -> bool,
-) -> Vec<MountEntry> {
+) -> Vec<DiskGroup> {
     let mut last_at: HashMap<&str, usize> = HashMap::new();
     for (i, e) in entries.iter().enumerate() {
         last_at.insert(e.mount.as_str(), i);
     }
 
-    let mut picked: Vec<(String, MountEntry)> = Vec::new();
+    let mut picked: Vec<(String, DiskGroup)> = Vec::new();
     for (i, e) in entries.iter().enumerate() {
         if last_at.get(e.mount.as_str()) != Some(&i) || !is_listed(e) || !usable(e) {
             continue;
         }
         let key = disk_key(e);
         match picked.iter_mut().find(|(k, _)| *k == key) {
-            None => picked.push((key, e.clone())),
-            Some((_, p)) => {
+            None => picked.push((
+                key,
+                DiskGroup {
+                    shown: e.clone(),
+                    members: vec![e.clone()],
+                },
+            )),
+            Some((_, g)) => {
                 // Shortest path wins; a tie goes to the lexically first.
-                if (e.mount.len(), &e.mount) < (p.mount.len(), &p.mount) {
-                    *p = e.clone();
+                if (e.mount.len(), &e.mount) < (g.shown.mount.len(), &g.shown.mount) {
+                    g.shown = e.clone();
                 }
+                g.members.push(e.clone());
             }
         }
     }
-    let mut picked: Vec<MountEntry> = picked.into_iter().map(|(_, e)| e).collect();
-    picked.sort_by(|a, b| (a.mount != "/", &a.mount).cmp(&(b.mount != "/", &b.mount)));
+    let mut picked: Vec<DiskGroup> = picked.into_iter().map(|(_, g)| g).collect();
+    picked.sort_by(|a, b| {
+        (a.shown.mount != "/", &a.shown.mount).cmp(&(b.shown.mount != "/", &b.shown.mount))
+    });
     picked
+}
+
+/// (total, used) bytes of a whole ZFS pool, the way `zfs list` shows its top
+/// dataset: used is everything in the pool (child datasets, snapshots,
+/// volumes), total is that plus what is still free.
+///
+/// `statvfs` on one dataset only answers for that dataset (its own data, plus
+/// the pool's free space as the size), so the pool's top dataset holding
+/// nothing but its children reads as an empty pool. `zfs_get` (the `zfs`
+/// command) answers for the whole pool and is asked first. Without it (no `zfs`
+/// command, as in a container), the mounted datasets are added up: each one's
+/// own data, plus the free space they share. That leaves out snapshots and
+/// datasets that are not mounted, so it can be a little low, never near zero.
+fn zfs_pool_usage(
+    pool: &str,
+    datasets: &[MountEntry],
+    stat: &mut impl FnMut(&str) -> Option<(u64, u64)>,
+    zfs_get: &mut impl FnMut(&str) -> Option<(u64, u64)>,
+) -> Option<(u64, u64)> {
+    if let Some(usage) = zfs_get(pool) {
+        return Some(usage);
+    }
+    let mut seen: Vec<&str> = Vec::new();
+    let mut used = 0u64;
+    let mut free: Option<u64> = None;
+    for d in datasets {
+        // A dataset mounted twice (a bind mount) is counted once.
+        if seen.contains(&d.source.as_str()) {
+            continue;
+        }
+        seen.push(&d.source);
+        if let Some((total, own)) = stat(&d.mount) {
+            let own = own.min(total);
+            used = used.saturating_add(own);
+            // The free space is the pool's, shared by all of them; a dataset
+            // with a quota sees less of it, so the largest figure is the pool's.
+            let left = total - own;
+            free = Some(free.map_or(left, |f| f.max(left)));
+        }
+    }
+    free.map(|f| (used.saturating_add(f), used))
+}
+
+/// The pool a ZFS dataset belongs to: "tank" for "tank/wap".
+fn zfs_pool_of(dataset: &str) -> &str {
+    dataset.split('/').next().unwrap_or(dataset)
+}
+
+/// (total, used) bytes from the output of
+/// `zfs get -Hp -o value used,available <pool>`: two lines, used first.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn parse_zfs_get(out: &str) -> Option<(u64, u64)> {
+    let mut lines = out.lines().map(str::trim).filter(|l| !l.is_empty());
+    let used: u64 = lines.next()?.parse().ok()?;
+    let available: u64 = lines.next()?.parse().ok()?;
+    if lines.next().is_some() {
+        return None;
+    }
+    Some((used.saturating_add(available), used))
 }
 
 /// Turn mountinfo text into the disk list: choose the mounts, ask `stat` for
@@ -187,18 +274,29 @@ pub fn select_disk_mounts(
 /// report no size, or (other than `/`) that are smaller than
 /// [`MIN_EXTRA_DISK_BYTES`]. At most `max` are returned, and `stat` is not asked about
 /// more than it takes to fill them.
+///
+/// A ZFS pool is one disk, sized as a whole by [`zfs_pool_usage`]: `zfs_get`
+/// gives a pool's (total, used) when the `zfs` command can, else its mounted
+/// datasets are added up.
 pub fn pick_disks(
     mountinfo: &str,
     usable: impl FnMut(&MountEntry) -> bool,
     mut stat: impl FnMut(&str) -> Option<(u64, u64)>,
+    mut zfs_get: impl FnMut(&str) -> Option<(u64, u64)>,
     max: usize,
 ) -> Vec<DiskUsage> {
     let mut out = Vec::new();
-    for e in select_disk_mounts(&parse_mountinfo(mountinfo), usable) {
+    for g in disk_groups(&parse_mountinfo(mountinfo), usable) {
         if out.len() >= max {
             break;
         }
-        if let Some((total, used)) = stat(&e.mount) {
+        let e = g.shown;
+        let usage = if e.fs_type == "zfs" {
+            zfs_pool_usage(zfs_pool_of(&e.source), &g.members, &mut stat, &mut zfs_get)
+        } else {
+            stat(&e.mount)
+        };
+        if let Some((total, used)) = usage {
             // `/` is the primary disk and always shows; any other one has to be
             // a disk worth the name (see MIN_EXTRA_DISK_BYTES).
             let big_enough = e.mount == "/" || total >= MIN_EXTRA_DISK_BYTES;
@@ -247,6 +345,7 @@ pub fn collect_disks() -> Vec<DiskUsage> {
         // is not a disk, whatever device it lives on.
         |e| std::path::Path::new(&e.mount).is_dir(),
         platform::statvfs_usage,
+        platform::zfs_pool_usage,
         MAX_DISKS,
     )
 }
@@ -321,11 +420,18 @@ mod platform {
     pub fn statvfs_usage(_path: &str) -> Option<(u64, u64)> {
         None
     }
+
+    pub fn zfs_pool_usage(_pool: &str) -> Option<(u64, u64)> {
+        None
+    }
 }
 
 #[cfg(target_os = "linux")]
 mod platform {
     use std::ffi::CString;
+    use std::io::Read;
+    use std::process::{Child, Command, Stdio};
+    use std::time::{Duration, Instant};
 
     /// Widen whatever integer type this target's libc uses for a statvfs
     /// count (u32 or u64 depending on the architecture) to u64. Going through
@@ -358,6 +464,57 @@ mod platform {
             wide(st.f_blocks),
             wide(st.f_bfree),
         ))
+    }
+
+    /// Longest the `zfs` command may take. A pool that is suspended can make
+    /// it hang; the disk list then just goes on without that answer.
+    const ZFS_TIMEOUT: Duration = Duration::from_secs(5);
+
+    /// (total, used) bytes of a whole ZFS pool from the `zfs` command (see
+    /// [`super::zfs_pool_usage`]). None when there is no `zfs` command, it
+    /// fails, or it does not answer within [`ZFS_TIMEOUT`].
+    pub fn zfs_pool_usage(pool: &str) -> Option<(u64, u64)> {
+        // A pool name comes from mountinfo; never let one pass as an option.
+        if pool.is_empty() || pool.starts_with('-') {
+            return None;
+        }
+        // A service's PATH may leave out the sbin directories.
+        for bin in ["zfs", "/usr/sbin/zfs", "/sbin/zfs"] {
+            let child = Command::new(bin)
+                .args(["get", "-Hp", "-o", "value", "used,available", pool])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn();
+            match child {
+                Ok(child) => return wait_for(child).and_then(|out| super::parse_zfs_get(&out)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => return None,
+            }
+        }
+        None
+    }
+
+    /// The child's output once it exits successfully within [`ZFS_TIMEOUT`];
+    /// killed and None otherwise. The output is two short lines, far below
+    /// what a pipe holds, so waiting before reading cannot block the child.
+    fn wait_for(mut child: Child) -> Option<String> {
+        let start = Instant::now();
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) if status.success() => break,
+                Ok(Some(_)) | Err(_) => return None,
+                Ok(None) if start.elapsed() >= ZFS_TIMEOUT => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            }
+        }
+        let mut out = String::new();
+        child.stdout.take()?.read_to_string(&mut out).ok()?;
+        Some(out)
     }
 }
 
@@ -548,6 +705,126 @@ mod tests {
         assert_eq!(select(text), vec!["/", "/tank"]);
     }
 
+    /// No `zfs` command: what a node in a container sees.
+    fn no_zfs(_pool: &str) -> Option<(u64, u64)> {
+        None
+    }
+
+    const TIB: u64 = 1024 * GIB;
+    const MIB: u64 = 1024 * 1024;
+
+    /// The case that was reported: the pool's top dataset holds nothing itself
+    /// (1 MiB), all the data is in a child dataset, and the disk read as empty.
+    /// `statvfs` on a ZFS dataset gives (its own data + the pool's free space,
+    /// its own data).
+    #[test]
+    fn a_zfs_pool_counts_the_data_in_its_child_datasets() {
+        let text = "\
+1 0 0:30 / / rw - ext4 /dev/sda1 rw
+2 0 0:40 / /tank rw - zfs tank rw
+3 0 0:41 / /tank/wap rw - zfs tank/wap rw
+";
+        let free = 39 * TIB;
+        let stat = |m: &str| match m {
+            "/" => Some((100 * GIB, 3 * GIB)),
+            "/tank" => Some((MIB + free, MIB)),
+            "/tank/wap" => Some((6 * TIB + free, 6 * TIB)),
+            _ => None,
+        };
+        let disks = pick_disks(text, |_| true, stat, no_zfs, MAX_DISKS);
+        assert_eq!(disks.len(), 2);
+        let tank = &disks[1];
+        assert_eq!(
+            (tank.mount.as_str(), tank.fs_type.as_str()),
+            ("/tank", "zfs")
+        );
+        assert_eq!(tank.used, 6 * TIB + MIB, "the child dataset's data counts");
+        assert_eq!(
+            tank.total,
+            6 * TIB + MIB + free,
+            "the shared free space once"
+        );
+    }
+
+    /// With the `zfs` command the pool answers for itself, snapshots and
+    /// datasets that are not mounted included, and its datasets are not
+    /// `statvfs`ed at all.
+    #[test]
+    fn the_zfs_command_answers_for_the_whole_pool_when_it_can() {
+        let text = "\
+1 0 0:40 / /tank rw - zfs tank rw
+2 0 0:41 / /tank/wap rw - zfs tank/wap rw
+3 0 0:42 / /backup rw - zfs backup rw
+";
+        let mut statted: Vec<String> = Vec::new();
+        let disks = pick_disks(
+            text,
+            |_| true,
+            |m| {
+                statted.push(m.to_string());
+                Some((20 * TIB, TIB))
+            },
+            |pool| match pool {
+                "tank" => Some((45 * TIB, 7 * TIB)),
+                _ => None, // this pool falls back to its datasets
+            },
+            MAX_DISKS,
+        );
+        let got: Vec<(&str, u64, u64)> = disks
+            .iter()
+            .map(|d| (d.mount.as_str(), d.total, d.used))
+            .collect();
+        assert_eq!(
+            got,
+            vec![("/backup", 20 * TIB, TIB), ("/tank", 45 * TIB, 7 * TIB)]
+        );
+        assert_eq!(statted, vec!["/backup"]);
+    }
+
+    /// A dataset mounted twice is counted once, a dataset with a quota does
+    /// not shrink the pool's free space, and another pool's datasets stay out.
+    #[test]
+    fn zfs_datasets_are_summed_once_each_and_only_within_their_pool() {
+        let text = "\
+1 0 0:40 / /tank rw - zfs tank rw
+2 0 0:41 / /tank/a rw - zfs tank/a rw
+3 0 0:41 / /srv/a-again rw - zfs tank/a rw
+4 0 0:42 / /tank/quota rw - zfs tank/quota rw
+5 0 0:50 / /other rw - zfs other rw
+";
+        let free = 10 * TIB;
+        let stat = |m: &str| match m {
+            "/tank" => Some((free, 0)),
+            "/tank/a" | "/srv/a-again" => Some((2 * TIB + free, 2 * TIB)),
+            // a 1 TiB quota: only 512 GiB of the pool's free space is its own
+            "/tank/quota" => Some((TIB, 512 * GIB)),
+            "/other" => Some((50 * TIB, 30 * TIB)),
+            _ => None,
+        };
+        let disks = pick_disks(text, |_| true, stat, no_zfs, MAX_DISKS);
+        let got: Vec<(&str, u64, u64)> = disks
+            .iter()
+            .map(|d| (d.mount.as_str(), d.total, d.used))
+            .collect();
+        let used = 2 * TIB + 512 * GIB;
+        assert_eq!(
+            got,
+            vec![("/other", 50 * TIB, 30 * TIB), ("/tank", used + free, used)]
+        );
+    }
+
+    #[test]
+    fn reads_the_zfs_get_output() {
+        assert_eq!(
+            parse_zfs_get("6800000000000\n43200000000000\n"),
+            Some((50_000_000_000_000, 6_800_000_000_000))
+        );
+        assert_eq!(parse_zfs_get(""), None);
+        assert_eq!(parse_zfs_get("123\n"), None, "available is missing");
+        assert_eq!(parse_zfs_get("123\n-\n"), None, "not a number");
+        assert_eq!(parse_zfs_get("1\n2\n3\n"), None, "more than asked for");
+    }
+
     #[test]
     fn a_mount_that_is_not_usable_does_not_hide_its_disk() {
         // A container bind-mounts a single file from the host's disk. The
@@ -611,6 +888,7 @@ mod tests {
                 "/odd" => Some((20 * GIB, 99 * GIB)),
                 _ => None,
             },
+            no_zfs,
             MAX_DISKS,
         );
         let disk = |mount: &str, fs_type: &str, total, used| DiskUsage {
@@ -651,7 +929,7 @@ mod tests {
             "/srv/volumes/tenant-5" => Some((9 * GIB + 800 * 1024 * 1024, 1)), // "9.75 GB"
             _ => None,
         };
-        let mounts: Vec<String> = pick_disks(text, |_| true, sizes, MAX_DISKS)
+        let mounts: Vec<String> = pick_disks(text, |_| true, sizes, no_zfs, MAX_DISKS)
             .into_iter()
             .map(|d| d.mount)
             .collect();
@@ -662,6 +940,7 @@ mod tests {
             "1 0 8:2 / / rw - ext4 /dev/vda1 rw\n",
             |_| true,
             |_| Some((2 * GIB, GIB)),
+            no_zfs,
             MAX_DISKS,
         );
         assert_eq!(only_root.len(), 1);
@@ -685,6 +964,7 @@ mod tests {
                 asked += 1;
                 Some((50 * GIB, GIB))
             },
+            no_zfs,
             MAX_DISKS,
         );
         assert_eq!(disks.len(), MAX_DISKS);
@@ -730,7 +1010,7 @@ mod tests {
 
     #[test]
     fn nothing_to_report_is_an_empty_list() {
-        assert!(pick_disks("", |_| true, |_| Some((50 * GIB, GIB)), MAX_DISKS).is_empty());
+        assert!(pick_disks("", |_| true, |_| Some((50 * GIB, GIB)), no_zfs, MAX_DISKS).is_empty());
     }
 
     fn one_disk(mount: &str) -> Vec<DiskUsage> {
