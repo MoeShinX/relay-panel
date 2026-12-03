@@ -5,6 +5,7 @@ import {
   countUnexportable,
   exportFileLabel,
   mergeBulkTargets,
+  parseBatchCreateRules,
   parseDest,
   ruleTargets,
   validateImportEntry,
@@ -413,5 +414,49 @@ describe('mergeBulkTargets', () => {
 
   it('leaves one blank row when there is nothing at all', () => {
     expect(mergeBulkTargets(blank, '   ').targets).toEqual([{ host: '', port: undefined, enabled: true }]);
+  });
+});
+
+describe('parseBatchCreateRules', () => {
+  it('parses name + target, optional listen port, reversed order, bare target, and delimiters', () => {
+    const input = [
+      'HK-1 198.51.100.1:443',
+      'JP-1 example.com:8443 20001',
+      '香港 1 号 [2001:db8::1]:443',
+      '新加坡,198.51.100.2:8080,20002',
+      '美国|198.51.100.3:80',
+      '198.51.100.4:53 DNS-备用',
+      '198.51.100.5:443',
+      '',
+    ].join('\n');
+    const r = parseBatchCreateRules(input);
+    expect(r.invalid).toEqual([]);
+    expect(r.entries).toEqual([
+      { line: 1, name: 'HK-1', host: '198.51.100.1', port: 443, listen_port: null },
+      { line: 2, name: 'JP-1', host: 'example.com', port: 8443, listen_port: 20001 },
+      { line: 3, name: '香港 1 号', host: '2001:db8::1', port: 443, listen_port: null },
+      { line: 4, name: '新加坡', host: '198.51.100.2', port: 8080, listen_port: 20002 },
+      { line: 5, name: '美国', host: '198.51.100.3', port: 80, listen_port: null },
+      { line: 6, name: 'DNS-备用', host: '198.51.100.4', port: 53, listen_port: null },
+      { line: 7, name: '198.51.100.5:443', host: '198.51.100.5', port: 443, listen_port: null },
+    ]);
+  });
+
+  it('reads a number after a bare target as the listen port, not a rule name', () => {
+    const r = parseBatchCreateRules(
+      ['example.com:443 20001', '198.51.100.1:80,20002', '198.51.100.2:443 70000', '1 198.51.100.3:443'].join('\n'),
+    );
+    expect(r.entries).toEqual([
+      { line: 1, name: 'example.com:443', host: 'example.com', port: 443, listen_port: 20001 },
+      { line: 2, name: '198.51.100.1:80', host: '198.51.100.1', port: 80, listen_port: 20002 },
+      { line: 4, name: '1', host: '198.51.100.3', port: 443, listen_port: null },
+    ]);
+    expect(r.invalid.map((i) => i.line)).toEqual([3]);
+  });
+
+  it('reports line numbers for malformed lines', () => {
+    const r = parseBatchCreateRules('ok 198.51.100.1:443\nbad-only-name\nbad-port 198.51.100.1:443 70000\nbad-dest 198.51.100.1');
+    expect(r.entries).toHaveLength(1);
+    expect(r.invalid.map((i) => i.line)).toEqual([2, 3, 4]);
   });
 });

@@ -154,6 +154,115 @@ export function mergeBulkTargets(
   };
 }
 
+/** One parsed line for the "Batch Create Rules" modal. */
+export interface BatchCreateRuleEntry {
+  line: number;
+  name: string;
+  host: string;
+  port: number;
+  listen_port: number | null;
+}
+
+function parsePortStrict(raw: string): number | null {
+  if (!/^\d+$/.test(raw)) return null;
+  const p = Number(raw);
+  return Number.isInteger(p) && p >= 1 && p <= 65535 ? p : null;
+}
+
+/**
+ * Parse multi-line text for batch-creating independent forwarding rules.
+ *
+ * Each non-empty line defines one rule. Supported formats:
+ * - `name host:port` (or separated by `,`, `，`, `|`, or tab)
+ * - `name host:port listen_port` (optional explicit listen port 1-65535)
+ * - `host:port name`
+ * - `host:port` (bare target; uses the target string as the rule name)
+ * - `host:port listen_port` (bare target with an explicit listen port)
+ *
+ * A pure number right after the target is always read as the listen port, never as
+ * a rule name, so `host:port 20001` listens on 20001 (and `host:port 70000` is an error).
+ *
+ * IPv6 targets must be bracketed (`[2001:db8::1]:443`).
+ */
+export function parseBatchCreateRules(
+  text: string,
+): { entries: BatchCreateRuleEntry[]; invalid: { line: number; raw: string }[] } {
+  const entries: BatchCreateRuleEntry[] = [];
+  const invalid: { line: number; raw: string }[] = [];
+  const lines = text.split(/\r?\n/);
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const raw = lines[i].trim();
+    if (!raw) continue;
+    const line = i + 1;
+
+    let parsed: BatchCreateRuleEntry | null = null;
+
+    if (/[|,，\t]/.test(raw)) {
+      const parts = raw.split(/[|,，\t]+/).map((p) => p.trim()).filter(Boolean);
+      if (parts.length === 1) {
+        const d = parseDest(parts[0]);
+        if (d) parsed = { line, name: parts[0], host: d.host, port: d.port, listen_port: null };
+      } else if (parts.length === 2) {
+        const dRight = parseDest(parts[1]);
+        const dLeft = parseDest(parts[0]);
+        if (dLeft && /^\d+$/.test(parts[1])) {
+          const lp = parsePortStrict(parts[1]);
+          if (lp != null) parsed = { line, name: parts[0], host: dLeft.host, port: dLeft.port, listen_port: lp };
+        } else if (dRight && parts[0]) {
+          parsed = { line, name: parts[0], host: dRight.host, port: dRight.port, listen_port: null };
+        } else if (dLeft && parts[1]) {
+          parsed = { line, name: parts[1], host: dLeft.host, port: dLeft.port, listen_port: null };
+        }
+      } else if (parts.length === 3) {
+        const dMid = parseDest(parts[1]);
+        const lp = parsePortStrict(parts[2]);
+        if (parts[0] && dMid && lp != null) {
+          parsed = { line, name: parts[0], host: dMid.host, port: dMid.port, listen_port: lp };
+        }
+      }
+    } else {
+      const tokens = raw.split(/\s+/).filter(Boolean);
+      if (tokens.length === 1) {
+        const d = parseDest(tokens[0]);
+        if (d) parsed = { line, name: tokens[0], host: d.host, port: d.port, listen_port: null };
+      } else {
+        const last = tokens[tokens.length - 1];
+        const secondLast = tokens[tokens.length - 2];
+        const lastPort = tokens.length >= 3 ? parsePortStrict(last) : null;
+        const secondLastDest = tokens.length >= 3 ? parseDest(secondLast) : null;
+        const lastDest = parseDest(last);
+        const firstDest = parseDest(tokens[0]);
+
+        if (tokens.length === 2 && firstDest && /^\d+$/.test(last)) {
+          const lp = parsePortStrict(last);
+          if (lp != null) parsed = { line, name: tokens[0], host: firstDest.host, port: firstDest.port, listen_port: lp };
+        } else if (lastPort != null && secondLastDest) {
+          const name = tokens.slice(0, -2).join(' ').trim();
+          if (name) {
+            parsed = { line, name, host: secondLastDest.host, port: secondLastDest.port, listen_port: lastPort };
+          }
+        } else if (lastDest) {
+          const name = tokens.slice(0, -1).join(' ').trim();
+          if (name) {
+            parsed = { line, name, host: lastDest.host, port: lastDest.port, listen_port: null };
+          }
+        } else if (firstDest) {
+          const name = tokens.slice(1).join(' ').trim();
+          if (name) {
+            parsed = { line, name, host: firstDest.host, port: firstDest.port, listen_port: null };
+          }
+        }
+      }
+    }
+
+    if (parsed) entries.push(parsed);
+    else invalid.push({ line, raw });
+  }
+
+  return { entries, invalid };
+}
+
 /** The loose entry shape the import box accepts (every field optional, validated
  *  by validateImportEntry before use). */
 export interface ImportEntry {

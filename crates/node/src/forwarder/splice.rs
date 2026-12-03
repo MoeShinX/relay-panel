@@ -70,21 +70,28 @@ impl Drop for Pipe {
 
 /// One raw `splice` call. Returns Ok(0) on EOF, Ok(n) on success, or an
 /// `io::Error` (WouldBlock is surfaced so the caller can wait for readiness).
+/// Retries automatically on `EINTR` so a signal never tears down a live TCP
+/// connection.
 fn splice_raw(from: RawFd, to: RawFd, len: usize) -> io::Result<usize> {
-    let n = unsafe {
-        libc::splice(
-            from,
-            std::ptr::null_mut(),
-            to,
-            std::ptr::null_mut(),
-            len,
-            (libc::SPLICE_F_MOVE | libc::SPLICE_F_NONBLOCK) as libc::c_uint,
-        )
-    };
-    if n < 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(n as usize)
+    loop {
+        let n = unsafe {
+            libc::splice(
+                from,
+                std::ptr::null_mut(),
+                to,
+                std::ptr::null_mut(),
+                len,
+                (libc::SPLICE_F_MOVE | libc::SPLICE_F_NONBLOCK) as libc::c_uint,
+            )
+        };
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        return Ok(n as usize);
     }
 }
 

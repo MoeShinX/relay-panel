@@ -619,3 +619,61 @@ describe('PROXY protocol', () => {
     expect(screen.getByText('ppUdpUnsupported')).toBeInTheDocument();
   });
 });
+
+describe('batch create rules', () => {
+  it('creates multiple named rules with auto and explicit listen ports', async () => {
+    mockPost.mockReset();
+    mockPost
+      .mockResolvedValueOnce(ok(null))
+      .mockResolvedValueOnce({ code: 409, message: 'port busy', data: null });
+    routes({ rules: ok([]), groups: ok([group({ id: 7, name: 'hk-in' })]) });
+
+    const user = userEvent.setup();
+    renderPage();
+    await waitFor(() => expect(screen.getByRole('button', { name: /batchCreateRules/ })).toBeInTheDocument());
+    await user.click(screen.getByRole('button', { name: /batchCreateRules/ }));
+
+    const box = await screen.findByLabelText('batchCreateRulesLabel');
+    await user.click(box);
+    await user.paste('HK-1 198.51.100.1:443\nJP-1 example.com:8443 20001');
+    await user.click(screen.getByRole('button', { name: 'create' }));
+
+    await waitFor(() => expect(mockPost).toHaveBeenCalledTimes(2));
+    expect(mockPost).toHaveBeenNthCalledWith(1, '/rules', expect.objectContaining({
+      name: 'HK-1',
+      listen_port: null,
+      protocol: 'tcp_udp',
+      device_group_in: 7,
+      target_addr: '198.51.100.1',
+      target_port: 443,
+      targets: [{ host: '198.51.100.1', port: 443, enabled: true }],
+    }));
+    expect(mockPost).toHaveBeenNthCalledWith(2, '/rules', expect.objectContaining({
+      name: 'JP-1',
+      listen_port: 20001,
+      protocol: 'tcp_udp',
+      device_group_in: 7,
+      target_addr: 'example.com',
+      target_port: 8443,
+      targets: [{ host: 'example.com', port: 8443, enabled: true }],
+    }));
+    expect(await screen.findByText(/port busy/)).toBeInTheDocument();
+  });
+
+  it('refuses to submit when any line is malformed', async () => {
+    mockPost.mockReset();
+    routes({ rules: ok([]), groups: ok([group({ id: 7, name: 'hk-in' })]) });
+
+    const user = userEvent.setup();
+    renderPage();
+    await waitFor(() => expect(screen.getByRole('button', { name: /batchCreateRules/ })).toBeInTheDocument());
+    await user.click(screen.getByRole('button', { name: /batchCreateRules/ }));
+
+    const box = await screen.findByLabelText('batchCreateRulesLabel');
+    await user.click(box);
+    await user.paste('HK-1 198.51.100.1:443\ninvalid-line');
+    await user.click(screen.getByRole('button', { name: 'create' }));
+
+    expect(mockPost).not.toHaveBeenCalled();
+  });
+});

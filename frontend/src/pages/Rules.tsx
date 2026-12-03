@@ -15,7 +15,7 @@ import { splitHosts } from '../utils/connectHosts';
 import { copyText } from '../utils/clipboard';
 import { moveRules } from '../utils/moveRules';
 import type { MoveResult } from '../utils/moveRules';
-import { asValidatedEntry, buildExportJSON, countUnexportable, exportFileLabel, mergeBulkTargets, parseDest, ruleTargets, validateImportEntry } from '../utils/rulesIO';
+import { asValidatedEntry, buildExportJSON, countUnexportable, exportFileLabel, mergeBulkTargets, parseBatchCreateRules, parseDest, ruleTargets, validateImportEntry } from '../utils/rulesIO';
 import type { TargetRow } from '../utils/rulesIO';
 
 const { Text } = Typography;
@@ -134,6 +134,12 @@ export default function Rules() {
   const [importText, setImportText] = useState('');
   const [importGroupId, setImportGroupId] = useState<number | undefined>(undefined);
   const [importResults, setImportResults] = useState<string[]>([]);
+  const [batchCreateOpen, setBatchCreateOpen] = useState(false);
+  const [batchGroupId, setBatchGroupId] = useState<number | undefined>(undefined);
+  const [batchProtocol, setBatchProtocol] = useState<'tcp_udp' | 'tcp' | 'udp'>('tcp_udp');
+  const [batchText, setBatchText] = useState('');
+  const [batchCreating, setBatchCreating] = useState(false);
+  const [batchResults, setBatchResults] = useState<{ ok: boolean; text: string }[] | null>(null);
   const [editing, setEditing] = useState<ForwardRule | null>(null);
   const [loading, setLoading] = useState(false);
   const [createForm] = Form.useForm();
@@ -497,6 +503,78 @@ const IMPORT_DEFAULTS = {
     if (results.length === 0) { message.error(t('importInvalidFormat')); return; }
     setImportResults(results);
     load(); // refresh rules in background
+  };
+
+  const batchParsed = useMemo(() => parseBatchCreateRules(batchText), [batchText]);
+
+  const openBatchCreate = () => {
+    const allowedIds = new Set((isAdmin ? groups.filter(g => g.group_type === 'in') : sharedGroups.filter(g => g.group_type === 'in')).map(g => g.id));
+    const defaultGid = selectedGroup != null && allowedIds.has(selectedGroup)
+      ? selectedGroup
+      : allowedIds.size === 1
+        ? Array.from(allowedIds)[0]
+        : undefined;
+    setBatchGroupId(defaultGid);
+    setBatchProtocol('tcp_udp');
+    setBatchText('');
+    setBatchResults(null);
+    setBatchCreateOpen(true);
+  };
+
+  const closeBatchCreate = () => {
+    if (batchCreating) return;
+    setBatchCreateOpen(false);
+    setBatchText('');
+    setBatchResults(null);
+  };
+
+  const handleBatchCreate = async () => {
+    if (!batchGroupId) {
+      message.error(t('selectInboundGroup'));
+      return;
+    }
+    const { entries, invalid } = parseBatchCreateRules(batchText);
+    if (invalid.length > 0) {
+      message.error(
+        t('batchCreateRulesInvalid').replace('{lines}', invalid.slice(0, 5).map(i => i.line).join(', ')),
+      );
+      return;
+    }
+    if (entries.length === 0) {
+      message.error(t('batchCreateRulesEmpty'));
+      return;
+    }
+    setBatchCreating(true);
+    const results: { ok: boolean; text: string }[] = [];
+    try {
+      for (const entry of entries) {
+        const destText = formatTargetHostPort(entry.host, entry.port);
+        const portText = entry.listen_port != null ? `:${entry.listen_port}` : t('batchCreateRulesAutoPort');
+        try {
+          const res = await api.post<unknown, ApiEnvelope<null>>('/rules', {
+            name: entry.name,
+            listen_port: entry.listen_port,
+            ...IMPORT_DEFAULTS,
+            protocol: batchProtocol,
+            tunnel_profile_id: null,
+            device_group_in: batchGroupId,
+            device_group_out: null,
+            target_addr: entry.host,
+            target_port: entry.port,
+            targets: [{ host: entry.host, port: entry.port, enabled: true }],
+            owner_uid: filterOwnerUid ?? undefined,
+          });
+          if (res.code === 0) results.push({ ok: true, text: `✅ ${entry.name} (${portText}) → ${destText}` });
+          else results.push({ ok: false, text: `❌ ${entry.name}: ${res.message}` });
+        } catch {
+          results.push({ ok: false, text: `❌ ${entry.name}: network error` });
+        }
+      }
+      setBatchResults(results);
+      load();
+    } finally {
+      setBatchCreating(false);
+    }
   };
   const handleUpdate = async (values: {
     name?: string; listen_port?: number; protocol?: string;
@@ -1217,6 +1295,7 @@ const IMPORT_DEFAULTS = {
           <Dropdown menu={{ items: exportMenuItems }}>
             <Button icon={<DownloadOutlined />}>{t('exportImport')}</Button>
           </Dropdown>
+          <Button icon={<PlusOutlined />} disabled={!isAdmin && sharedLoadFailed} onClick={openBatchCreate}>{t('batchCreateRules')}</Button>
           <Button type="primary" icon={<PlusOutlined />} disabled={!isAdmin && sharedLoadFailed} onClick={() => { createForm.resetFields(); setCreateTab('basic'); setCreateOpen(true); }}>{t('addRule')}</Button>
         </Space>
       </div>
@@ -1388,6 +1467,96 @@ const IMPORT_DEFAULTS = {
             },
           ]} />
         </Form>
+      </Modal>
+
+      <Modal
+        title={t('batchCreateRulesTitle')}
+        open={batchCreateOpen}
+        onCancel={closeBatchCreate}
+        onOk={batchResults ? undefined : handleBatchCreate}
+        okText={t('create')}
+        cancelText={t('cancel')}
+        confirmLoading={batchCreating}
+        width={600}
+        footer={batchResults ? <Button onClick={closeBatchCreate}>{t('close')}</Button> : undefined}
+      >
+        {!batchResults ? (
+          <>
+            {filterOwnerUid && (
+              <Alert
+                type="info"
+                showIcon
+                style={{ marginBottom: 12 }}
+                title={t('creatingRuleFor').replace('{user}', userMap.get(filterOwnerUid) ?? `#${filterOwnerUid}`)}
+              />
+            )}
+            <div className="rp-form-grid-2">
+              <Form.Item label={t('inboundGroup')} required style={{ marginBottom: 12 }}>
+                <Select
+                  aria-label={t('inboundGroup')}
+                  value={batchGroupId}
+                  onChange={setBatchGroupId}
+                  options={allInGroups.map(g => ({ value: g.id, label: g.name }))}
+                  placeholder={allInGroups.length ? t('select') : t('createGroupFirst')}
+                  style={{ width: '100%' }}
+                />
+              </Form.Item>
+              <Form.Item label={t('protocol')} required style={{ marginBottom: 12 }}>
+                <Select
+                  aria-label={t('protocol')}
+                  value={batchProtocol}
+                  onChange={(v) => setBatchProtocol(v as 'tcp_udp' | 'tcp' | 'udp')}
+                  options={protocolOptions}
+                  style={{ width: '100%' }}
+                />
+              </Form.Item>
+            </div>
+            {renderHostHint(batchGroupId)}
+            <Form.Item label={t('batchCreateRulesLabel')} style={{ marginBottom: 6 }}>
+              <TextArea
+                rows={8}
+                value={batchText}
+                onChange={(e) => setBatchText(e.target.value)}
+                aria-label={t('batchCreateRulesLabel')}
+                placeholder={'HK-1 198.51.100.1:443\nJP-1 example.com:8443 20001\n[2001:db8::1]:443'}
+              />
+            </Form.Item>
+            <Text type="secondary" style={{ display: 'block', fontSize: 12.5 }}>
+              {t('batchCreateRulesHint')}
+            </Text>
+            {batchText.trim() !== '' && (
+              <div style={{ marginTop: 8 }}>
+                {batchParsed.invalid.length > 0 ? (
+                  <Alert
+                    type="warning"
+                    showIcon
+                    title={t('batchCreateRulesInvalid').replace('{lines}', batchParsed.invalid.slice(0, 5).map(i => i.line).join(', '))}
+                  />
+                ) : (
+                  <Text type="secondary" style={{ fontSize: 12.5 }}>
+                    {t('batchCreateRulesPreview').replace('{count}', String(batchParsed.entries.length))}
+                  </Text>
+                )}
+              </div>
+            )}
+          </>
+        ) : (
+          <div aria-live="polite" aria-label={t('batchCreateRulesTitle')}>
+            <Alert
+              type={batchResults.every(r => r.ok) ? 'success' : 'warning'}
+              showIcon
+              style={{ marginBottom: 12 }}
+              title={t('batchCreateRulesDone')
+                .replace('{ok}', String(batchResults.filter(r => r.ok).length))
+                .replace('{fail}', String(batchResults.filter(r => !r.ok).length))}
+            />
+            <div style={{ maxHeight: 300, overflowY: 'auto' }}>
+              {batchResults.map((r, i) => (
+                <div key={i} style={{ fontFamily: 'var(--rp-font-mono)', fontSize: 13, lineHeight: 1.8 }}>{r.text}</div>
+              ))}
+            </div>
+          </div>
+        )}
       </Modal>
 
       <Modal title={t('import')} open={importOpen} onCancel={() => { setImportOpen(false); setImportText(''); setImportResults([]); }}

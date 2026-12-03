@@ -10,6 +10,14 @@ independent `v*` / `node-v*` tracks since this release).
 
 ## [Unreleased]
 
+### Added
+
+- **Batch-create rules**: My Rules has a new *Batch create* button. Paste one
+  rule per line (`name address:port [listen port]`; commas, `|` or tabs also
+  work, and a bare `address:port` uses the target as the name), check the
+  preview, and the rules are created one by one with a per-line result. The
+  old *Bulk add* button in the rule form is renamed *Bulk add targets*.
+
 ## [1.3.6] - 2026-11-28
 
 Released with node-v1.3.3. The host TCP/UDP counts need both the panel and

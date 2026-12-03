@@ -34,12 +34,28 @@ use tokio::time::Instant;
 /// immediately, then throttle back to the refill rate.
 const BURST_SECS: u64 = 1;
 
+/// Cap on one wait step while an existing debt clears, so tasks wake promptly
+/// instead of sleeping for long stretches behind cancelled/slow peers.
+const MAX_WAIT_STEP: Duration = Duration::from_millis(250);
+
+enum ChargeOutcome {
+    /// Tokens were charged and balance stayed >= 0; proceed immediately.
+    Ready,
+    /// Tokens were charged (from a non-negative balance into debt); sleep for
+    /// this chunk's own debt and then proceed.
+    ChargedWait(Duration),
+    /// The bucket is already in debt from an earlier caller. Sleep without
+    /// charging yet and retry — prevents unbounded multi-minute debt buildup
+    /// under high concurrency and leaves zero phantom debt if the task cancels.
+    WaitBeforeCharge(Duration),
+}
+
 struct Bucket {
     /// Refill rate in bytes/sec. 0 = this direction is unlimited.
     rate_bps: u64,
     /// Current token balance in bytes. The POSITIVE side is capped at
-    /// rate_bps * BURST_SECS; the balance MAY go negative ("debt") so a chunk
-    /// bigger than the burst capacity is still admitted (with a longer wait).
+    /// rate_bps * BURST_SECS; the balance MAY go negative for a single chunk
+    /// once tokens >= 0 so a chunk bigger than burst capacity is still admitted.
     tokens: f64,
     last_refill: Instant,
 }
@@ -54,21 +70,7 @@ impl Bucket {
         }
     }
 
-    /// SYNCHRONOUS: refill by elapsed wall time (positive side capped at the
-    /// burst ceiling), then charge `want` bytes — the balance is allowed to go
-    /// negative. Returns `Some(wait)` if the caller must sleep to repay the
-    /// resulting debt, or `None` if there was enough balance.
-    ///
-    /// This intentionally does NOT sleep: the caller (RuleLimiter::charge) holds
-    /// the bucket lock only for this call and releases it BEFORE sleeping, so a
-    /// throttled connection never blocks the other connections sharing the
-    /// bucket. Because `want` is charged unconditionally (into debt if needed),
-    /// there is no unbounded retry loop — a large chunk simply yields a larger
-    /// (but finite) `wait`.
-    fn charge(&mut self, want: u64) -> Option<Duration> {
-        if self.rate_bps == 0 {
-            return None;
-        }
+    fn refill(&mut self) {
         let now = Instant::now();
         let elapsed = now.duration_since(self.last_refill).as_secs_f64();
         self.last_refill = now;
@@ -79,12 +81,49 @@ impl Bucket {
             // Only the positive (burst-credit) side is capped; debt is not.
             self.tokens = cap;
         }
+    }
+
+    /// SYNCHRONOUS: refill by elapsed wall time, then either:
+    /// - wait without charging if the bucket is already in debt (so high
+    ///   concurrency cannot stack unbounded debt and cancelled waiters never
+    ///   leak ghost debt), or
+    /// - charge `want` bytes once `tokens >= 0` (allowing a single chunk larger
+    ///   than `BURST_SECS * rate_bps` to proceed after repaying its own debt).
+    ///
+    /// Never sleeps under the lock — the caller drops the mutex guard first.
+    fn try_charge(&mut self, want: u64) -> ChargeOutcome {
+        if self.rate_bps == 0 {
+            return ChargeOutcome::Ready;
+        }
+        self.refill();
+
+        if self.tokens < 0.0 {
+            let wait = Duration::from_secs_f64((-self.tokens / self.rate_bps as f64).max(0.001))
+                .min(MAX_WAIT_STEP);
+            return ChargeOutcome::WaitBeforeCharge(wait);
+        }
+
         self.tokens -= want as f64;
         if self.tokens >= 0.0 {
-            None
+            ChargeOutcome::Ready
         } else {
-            Some(Duration::from_secs_f64(-self.tokens / self.rate_bps as f64))
+            ChargeOutcome::ChargedWait(Duration::from_secs_f64(-self.tokens / self.rate_bps as f64))
         }
+    }
+
+    /// Non-blocking policing check (used on the single-loop UDP upload path):
+    /// admits `want` bytes iff the bucket is not currently in debt; otherwise
+    /// returns `false` immediately without sleeping or charging debt.
+    fn try_admit(&mut self, want: u64) -> bool {
+        if self.rate_bps == 0 {
+            return true;
+        }
+        self.refill();
+        if self.tokens < 0.0 {
+            return false;
+        }
+        self.tokens -= want as f64;
+        true
     }
 }
 
@@ -118,14 +157,23 @@ impl RuleLimiter {
         self.unlimited
     }
 
-    /// Charge `n` bytes against a bucket, then sleep for any resulting debt.
-    /// The lock is held ONLY for the synchronous `charge()` and is dropped
-    /// (end of the block) BEFORE the sleep — so a throttled connection never
-    /// holds the shared bucket lock while it waits.
+    /// Charge `n` bytes against a bucket, waiting until prior debt clears so
+    /// debt never stacks unboundedly across many concurrent connections.
+    /// The lock is held ONLY for the synchronous `try_charge()` and is dropped
+    /// BEFORE any sleep.
     async fn charge(bucket: &Mutex<Bucket>, n: u64) {
-        let wait = { bucket.lock().await.charge(n) };
-        if let Some(w) = wait {
-            tokio::time::sleep(w).await;
+        loop {
+            let outcome = { bucket.lock().await.try_charge(n) };
+            match outcome {
+                ChargeOutcome::Ready => return,
+                ChargeOutcome::ChargedWait(w) => {
+                    tokio::time::sleep(w).await;
+                    return;
+                }
+                ChargeOutcome::WaitBeforeCharge(w) => {
+                    tokio::time::sleep(w).await;
+                }
+            }
         }
     }
 
@@ -135,6 +183,14 @@ impl RuleLimiter {
             return;
         }
         Self::charge(&self.upload, n).await;
+    }
+
+    /// Non-blocking upload admission check for datagram receive loops.
+    pub async fn try_acquire_upload(&self, n: u64) -> bool {
+        if self.unlimited {
+            return true;
+        }
+        self.upload.lock().await.try_admit(n)
     }
 
     /// Reserve `n` download (target→client) bytes. No-op for unlimited limiters.
@@ -169,6 +225,12 @@ impl RateLimit {
     pub async fn acquire_upload(&self, n: u64) {
         if let RateLimit::Limited(l) = self {
             l.acquire_upload(n).await;
+        }
+    }
+    pub async fn try_acquire_upload(&self, n: u64) -> bool {
+        match self {
+            RateLimit::Unlimited => true,
+            RateLimit::Limited(l) => l.try_acquire_upload(n).await,
         }
     }
     pub async fn acquire_download(&self, n: u64) {
@@ -274,5 +336,62 @@ mod tests {
             "aggregate must pace to the cap, got {:?}",
             elapsed
         );
+    }
+
+    /// A waiting task cancelled before it reaches the front must NOT leave
+    /// phantom debt behind for other connections sharing the same rule limiter.
+    #[tokio::test]
+    async fn cancelled_waiter_leaves_no_phantom_debt() {
+        let r = RateLimit::new(Some(100_000), None);
+        // Drain burst + create 300ms of debt (tokens = -30_000).
+        r.acquire_upload(130_000).await;
+        // Immediately drain again so bucket is in debt (~300ms).
+        let r_holder = r.clone();
+        let holder = tokio::spawn(async move { r_holder.acquire_upload(30_000).await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // Spawn 20 waiters each wanting 100_000 bytes (would stack 20s of debt
+        // under the old unbounded-debt design) and cancel them immediately.
+        let mut waiters = Vec::new();
+        for _ in 0..20 {
+            let rc = r.clone();
+            waiters.push(tokio::spawn(
+                async move { rc.acquire_upload(100_000).await },
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        for w in waiters {
+            w.abort();
+            let _ = w.await;
+        }
+        holder.await.unwrap();
+
+        // A fresh caller must finish promptly (~0.1s), NOT wait 20s for aborted waiters.
+        let start = Instant::now();
+        r.acquire_upload(10_000).await;
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "cancelled waiters must not leave phantom debt, took {:?}",
+            start.elapsed()
+        );
+    }
+
+    /// Non-blocking UDP upload admission: returns immediately without sleeping,
+    /// admits when non-negative, rejects while in debt, and admits after refill.
+    #[tokio::test]
+    async fn try_acquire_upload_never_blocks_and_polices_over_cap() {
+        let r = RateLimit::new(Some(10_000), None);
+        let start = Instant::now();
+        // Consumes initial 10_000 burst + 2_000 debt (~200ms).
+        assert!(r.try_acquire_upload(12_000).await);
+        // Immediately over cap: rejected without sleeping.
+        assert!(!r.try_acquire_upload(100).await);
+        assert!(
+            start.elapsed() < Duration::from_millis(50),
+            "try_acquire_upload must never sleep"
+        );
+        // After refill (~250ms), admitted again.
+        tokio::time::sleep(Duration::from_millis(260)).await;
+        assert!(r.try_acquire_upload(100).await);
     }
 }

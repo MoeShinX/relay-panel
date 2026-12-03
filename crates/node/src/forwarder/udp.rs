@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::net::UdpSocket;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch, Semaphore};
 use tokio::time;
 
 use super::fd_budget::{FdBudget, UdpFdGuard};
@@ -34,6 +34,12 @@ use super::selector::TargetSelector;
 use crate::reporter::{ConnectionTracker, RuleCounterHandle, TrafficCounter, UDP_SESSION_TIMEOUT};
 
 const UDP_BUF_SIZE: usize = 65535;
+/// Maximum time a single target DNS lookup may take when opening a new UDP
+/// session (mirrors TCP's 5s single-target budget).
+const UDP_DNS_TIMEOUT: Duration = Duration::from_secs(5);
+/// Maximum concurrent in-flight new-session setups (DNS + outbound connect) per
+/// UDP listener so a spoofed-source burst cannot spawn unbounded tasks.
+const MAX_CONCURRENT_UDP_SETUPS: usize = 256;
 /// How often the periodic sweeper runs. Sessions themselves expire on the
 /// shared UDP_SESSION_TIMEOUT; this just controls how quickly an idle node
 // converges back to 0 in the absence of new datagrams.
@@ -280,16 +286,33 @@ struct UdpSession {
 /// v1.2.12: tears down a listener's session state when `serve_udp_listener`
 /// returns or is aborted (rule removed / restarted). The sweeper is a detached
 /// task that used to outlive its listener forever; clearing the map drops every
-/// session's `_stop`, which ends all reply readers.
+/// session's `_stop`, which ends all reply readers. `shutdown` also cancels
+/// any in-flight off-loop new-session setup tasks so they cannot publish a
+/// session after teardown.
 struct SessionsTeardown {
     sessions: Arc<Sessions>,
     sweeper: tokio::task::AbortHandle,
+    shutdown: watch::Sender<bool>,
 }
 
 impl Drop for SessionsTeardown {
     fn drop(&mut self) {
+        let _ = self.shutdown.send(true);
         self.sweeper.abort();
         self.sessions.clear();
+    }
+}
+
+/// Removes `src` from the in-flight new-session dedup map when a spawned setup
+/// task finishes, cancels, or panics.
+struct PendingGuard {
+    pending: Arc<DashMap<SocketAddr, ()>>,
+    src: SocketAddr,
+}
+
+impl Drop for PendingGuard {
+    fn drop(&mut self) {
+        self.pending.remove(&self.src);
     }
 }
 
@@ -371,10 +394,15 @@ pub async fn serve_udp_listener(
             }
         }
     });
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let _teardown = SessionsTeardown {
         sessions: sessions.clone(),
         sweeper: sweeper.abort_handle(),
+        shutdown: shutdown_tx,
     };
+    let pending: Arc<DashMap<SocketAddr, ()>> = Arc::new(DashMap::new());
+    let setup_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_UDP_SETUPS));
+    let targets = Arc::new(targets);
 
     let mut buf = vec![0u8; UDP_BUF_SIZE];
     loop {
@@ -405,70 +433,104 @@ pub async fn serve_udp_listener(
             s.outbound.clone()
         });
 
-        let outbound_sock = if let Some(sock) = existing {
-            sock
-        } else {
-            // v1.2.12: a place under the node-wide cap first, before any
-            // socket is opened. Refused: drop the datagram.
-            // The source's own limit comes first: one address cannot fill the
-            // node-wide cap and lock every other client out.
-            let (slot, source) = match acquire_session_slots(
-                src.ip(),
-                &UDP_SOURCES,
-                udp_sessions_per_ip_cap(),
-                fd_budget,
-            ) {
-                Ok(slots) => slots,
-                Err(Refusal::PerSource) => {
-                    note_source_refused(src.ip(), port);
-                    continue;
-                }
-                Err(Refusal::NodeWide) => {
-                    note_session_refused(fd_budget, port);
-                    continue;
-                }
-            };
-            // New session: pick a target and give the session an ephemeral
-            // outbound socket connected to it, all WITHOUT holding any map
-            // guard. Targets are tried in selector order, resolving lazily: a
-            // healthy primary costs one DNS lookup. UDP affinity is still per
-            // NEW session, and a connect failure falls through to a healthy
-            // standby.
-            //
-            // node-v1.2.8: the socket is bound per attempt, in the family of
-            // the address the target resolved to. It used to be one IPv4
-            // socket bound up front, which could never reach an IPv6 target.
-            //
-            // A bind for an IPv4 target fails only when OUTBOUND_BIND_IPV4
-            // names an address this host no longer has: a local fault that
-            // says nothing about any target's health. It ends the attempt
-            // unreported (see AttemptError::Local) — reported per target it
-            // would trip all of them, and the log would blame the targets. An
-            // IPv6 socket that cannot be had means this host has no IPv6, so
-            // that target really is unreachable from here; reporting it lets
-            // the rule fail over to an IPv4 standby.
-            let Some((target, sock)) = connect_udp_target(
-                &targets,
-                &selector,
-                port,
-                block_local_targets,
-                |addr| async move {
-                    let sock = super::outbound::udp_outbound_socket(addr, source_ipv4)
-                        .await
-                        .map_err(|e| match addr {
-                            SocketAddr::V4(_) => AttemptError::Local(e),
-                            SocketAddr::V6(_) => {
-                                AttemptError::Target(std::io::Error::other(e.to_string()))
-                            }
-                        })?;
-                    sock.connect(addr).await?;
-                    Ok(sock)
-                },
-            )
-            .await
-            else {
+        if let Some(outbound_sock) = existing {
+            // Register/refresh this client with the tracker on every datagram
+            // that has a session.
+            connections.udp_touch(src, rule_id).await;
+
+            // Police upload bandwidth WITHOUT sleeping in the single receive
+            // loop: sleeping here would stall every other active UDP session on
+            // this port (and let a shared TCP burst freeze UDP).
+            if !rate_limit.try_acquire_upload(n as u64).await {
                 continue;
+            }
+            if let Err(e) = outbound_sock.send(&buf[..n]).await {
+                tracing::debug!("UDP port {}: send to target failed: {}", port, e);
+            } else {
+                bytes.add_upload(n as u64);
+            }
+            continue;
+        }
+
+        // Slow path: new client session. Run DNS resolution + outbound socket
+        // setup OFF the receive loop so a slow resolver never stalls existing
+        // sessions on this port. Deduplicate per source address and bound total
+        // concurrent setups so bursts cannot spawn unbounded tasks.
+        if pending.contains_key(&src) {
+            continue;
+        }
+        let Ok(permit) = setup_sem.clone().try_acquire_owned() else {
+            continue;
+        };
+        // Acquire a place under the per-source and node-wide caps BEFORE
+        // spawning, preserving exact admission accounting and refusal warnings.
+        let (slot, source) = match acquire_session_slots(
+            src.ip(),
+            &UDP_SOURCES,
+            udp_sessions_per_ip_cap(),
+            fd_budget,
+        ) {
+            Ok(slots) => slots,
+            Err(Refusal::PerSource) => {
+                note_source_refused(src.ip(), port);
+                continue;
+            }
+            Err(Refusal::NodeWide) => {
+                note_session_refused(fd_budget, port);
+                continue;
+            }
+        };
+        if pending.insert(src, ()).is_some() {
+            continue;
+        }
+        let pending_guard = PendingGuard {
+            pending: pending.clone(),
+            src,
+        };
+        let payload = buf[..n].to_vec();
+        let inbound_c = inbound.clone();
+        let targets_c = targets.clone();
+        let selector_c = selector.clone();
+        let sessions_c = sessions.clone();
+        let connections_c = connections.clone();
+        let bytes_c = bytes.clone();
+        let rate_limit_c = rate_limit.clone();
+        let mut shutdown_c = shutdown_rx.clone();
+
+        tokio::spawn(async move {
+            let _permit = permit;
+            let _pending_guard = pending_guard;
+
+            let connected = tokio::select! {
+                biased;
+                _ = shutdown_c.changed() => return,
+                res = connect_udp_target(
+                    &targets_c,
+                    &selector_c,
+                    port,
+                    block_local_targets,
+                    |addr| async move {
+                        let sock = super::outbound::udp_outbound_socket(addr, source_ipv4)
+                            .await
+                            .map_err(|e| match addr {
+                                SocketAddr::V4(_) => AttemptError::Local(e),
+                                SocketAddr::V6(_) => {
+                                    AttemptError::Target(std::io::Error::other(e.to_string()))
+                                }
+                            })?;
+                        sock.connect(addr).await?;
+                        Ok(sock)
+                    },
+                ) => res,
             };
+
+            let Some((target, sock)) = connected else {
+                return;
+            };
+            if *shutdown_c.borrow() {
+                return;
+            }
+
             let outbound = Arc::new(SessionSocket {
                 sock,
                 _slot: slot,
@@ -476,11 +538,9 @@ pub async fn serve_udp_listener(
             });
 
             // Publish via the entry API (per-shard lock, sync — no .await while
-            // the guard is held). Double-check for a concurrent datagram from the
-            // same client that won the race while we were connecting: if one did,
-            // use the winner and drop ours.
+            // the guard is held).
             let now = tokio::time::Instant::now();
-            let (chosen, reader_stop) = match sessions.entry(src) {
+            let (chosen, reader_stop) = match sessions_c.entry(src) {
                 Entry::Occupied(mut e) => {
                     e.get_mut().last_active = now;
                     (e.get().outbound.clone(), None)
@@ -496,8 +556,12 @@ pub async fn serve_udp_listener(
                 }
             };
 
+            if *shutdown_c.borrow() {
+                sessions_c.remove(&src);
+                return;
+            }
+
             if let Some(stop) = reader_stop {
-                // Log the new session (the target is known only on this path).
                 tracing::debug!(
                     "UDP port {}: new session {} -> {} (rule {})",
                     port,
@@ -505,40 +569,30 @@ pub async fn serve_udp_listener(
                     target,
                     rule_id
                 );
-                // Spawn the target -> client reader for OUR socket.
                 let relay = ReplyRelay {
                     outbound: outbound.clone(),
-                    inbound: inbound.clone(),
-                    sessions: sessions.clone(),
-                    connections: connections.clone(),
-                    bytes: bytes.clone(),
-                    rate_limit: rate_limit.clone(),
+                    inbound: inbound_c,
+                    sessions: sessions_c,
+                    connections: connections_c.clone(),
+                    bytes: bytes_c.clone(),
+                    rate_limit: rate_limit_c.clone(),
                     src,
                     rule_id,
                     port,
                 };
                 tokio::spawn(relay.run(stop));
             }
-            chosen
-        };
 
-        // Register/refresh this client with the tracker on every datagram that
-        // has a session. The tracker is a sharded DashMap (keyed by
-        // client+rule), so this is a cheap per-shard op and keeps the panel's
-        // count accurate. v1.2.12: only after the session exists — a datagram
-        // refused by the cap (or with no reachable target) used to add a
-        // tracker entry per spoofed source all the same.
-        connections.udp_touch(src, rule_id).await;
-
-        // Forward client datagram to target via the connected outbound socket.
-        // v0.4.6: throttle client→target (upload) bytes through the shared
-        // per-rule limiter BEFORE sending.
-        rate_limit.acquire_upload(n as u64).await;
-        if let Err(e) = outbound_sock.send(&buf[..n]).await {
-            tracing::debug!("UDP port {}: send to target failed: {}", port, e);
-        } else {
-            bytes.add_upload(n as u64);
-        }
+            connections_c.udp_touch(src, rule_id).await;
+            if !rate_limit_c.try_acquire_upload(payload.len() as u64).await {
+                return;
+            }
+            if let Err(e) = chosen.send(&payload).await {
+                tracing::debug!("UDP port {}: send to target failed: {}", port, e);
+            } else {
+                bytes_c.add_upload(payload.len() as u64);
+            }
+        });
     }
 }
 
@@ -650,15 +704,55 @@ async fn connect_udp_target<F, Fut, S>(
     selector: &TargetSelector,
     port: u16,
     block_local_targets: bool,
-    mut connect: F,
+    connect: F,
 ) -> Option<(SocketAddr, S)>
 where
     F: FnMut(SocketAddr) -> Fut,
     Fut: Future<Output = Result<S, AttemptError>>,
 {
+    connect_udp_target_with_resolver(
+        targets,
+        selector,
+        port,
+        block_local_targets,
+        UDP_DNS_TIMEOUT,
+        super::outbound::resolve_cached,
+        connect,
+    )
+    .await
+}
+
+async fn connect_udp_target_with_resolver<'a, R, RFut, F, Fut, S>(
+    targets: &'a [String],
+    selector: &TargetSelector,
+    port: u16,
+    block_local_targets: bool,
+    dns_timeout: Duration,
+    mut resolve: R,
+    mut connect: F,
+) -> Option<(SocketAddr, S)>
+where
+    R: FnMut(&'a str) -> RFut,
+    RFut: Future<Output = std::io::Result<Vec<SocketAddr>>>,
+    F: FnMut(SocketAddr) -> Fut,
+    Fut: Future<Output = Result<S, AttemptError>>,
+{
     for idx in selector.order() {
         let Some(t) = targets.get(idx) else { continue };
-        let addr = match super::outbound::resolve_cached(t).await {
+        let resolved = match tokio::time::timeout(dns_timeout, resolve(t.as_str())).await {
+            Ok(res) => res,
+            Err(_) => {
+                selector.report(idx, false);
+                tracing::warn!(
+                    "UDP port {}: DNS resolution timed out for {} after {:?}",
+                    port,
+                    t,
+                    dns_timeout
+                );
+                continue;
+            }
+        };
+        let addr = match resolved {
             Ok(addrs) => {
                 let mut filtered = addrs.into_iter().filter(|a| {
                     !block_local_targets || !relay_shared::protocol::is_local_ip(a.ip())
@@ -1232,6 +1326,7 @@ mod tests {
         drop(SessionsTeardown {
             sessions: sessions.clone(),
             sweeper: tokio::spawn(std::future::pending::<()>()).abort_handle(),
+            shutdown: watch::channel(false).0,
         });
         for reader in readers {
             tokio::time::timeout(Duration::from_secs(2), reader)
@@ -1501,6 +1596,99 @@ mod tests {
         assert!(!counter.has_rule(rule_id).await);
         assert_eq!(read_rule_bytes(&counter, rule_id).await, None);
 
+        echo_handle.abort();
+    }
+
+    /// A hanging DNS lookup for a primary UDP target must time out within
+    /// `dns_timeout` and fail over to the standby instead of stalling forever.
+    #[tokio::test]
+    async fn connect_udp_target_times_out_hanging_dns_and_fails_over() {
+        let targets = vec!["hang.invalid:443".to_string(), "127.0.0.2:9".to_string()];
+        let selector = TargetSelector::new(LoadBalanceStrategy::Failover, 2);
+        let started = tokio::time::Instant::now();
+        let got = connect_udp_target_with_resolver(
+            &targets,
+            &selector,
+            5000,
+            false,
+            Duration::from_millis(80),
+            |target| async move {
+                if target == "hang.invalid:443" {
+                    std::future::pending::<std::io::Result<Vec<SocketAddr>>>().await
+                } else {
+                    Ok(vec!["127.0.0.2:9".parse().unwrap()])
+                }
+            },
+            always_ok,
+        )
+        .await;
+        assert_eq!(addr_of(got), Some("127.0.0.2:9".parse().unwrap()));
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "hanging DNS must time out promptly, took {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// Upload rate limiting on UDP must police excess datagrams without sleeping
+    /// in the receive loop, and must resume forwarding once tokens refill.
+    #[tokio::test]
+    async fn udp_upload_rate_limit_polices_without_stalling_listener() {
+        let (target_addr, echo_handle) = spawn_udp_echo().await;
+        let inbound = Arc::new(loopback_udp().await);
+        let listen_addr = inbound.local_addr().unwrap();
+        let counter = Arc::new(TrafficCounter::new());
+        let connections = Arc::new(ConnectionTracker::new());
+        // 500 B/s (500-byte burst): first 600-byte datagram puts the bucket into
+        // debt (~200ms); immediate second datagram is policed without stalling;
+        // after refill (~350ms), a third datagram forwards normally.
+        let limiter = RateLimit::new(Some(500), None);
+
+        let listener_task = tokio::spawn(serve_udp_listener(
+            inbound,
+            vec![target_addr.to_string()],
+            Arc::new(TargetSelector::new(LoadBalanceStrategy::First, 1)),
+            limiter,
+            counter,
+            connections,
+            88,
+            None,
+            false,
+            test_budget(64),
+        ));
+
+        let client = loopback_udp().await;
+        let first = vec![b'a'; 600];
+        client.send_to(&first, listen_addr).await.unwrap();
+        let mut rbuf = [0u8; 1024];
+        let (n1, _) = tokio::time::timeout(Duration::from_secs(2), client.recv_from(&mut rbuf))
+            .await
+            .expect("first datagram must be forwarded")
+            .unwrap();
+        assert_eq!(n1, first.len());
+
+        // Immediately send an over-budget datagram: must be dropped promptly.
+        let second = vec![b'b'; 200];
+        client.send_to(&second, listen_addr).await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(120), client.recv_from(&mut rbuf))
+                .await
+                .is_err(),
+            "over-budget datagram should be policed while bucket is in debt"
+        );
+
+        // Wait for the ~200ms debt to refill, then verify normal forwarding resumes.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let third = b"recovered-after-refill";
+        client.send_to(third, listen_addr).await.unwrap();
+        let (n3, _) = tokio::time::timeout(Duration::from_secs(2), client.recv_from(&mut rbuf))
+            .await
+            .expect("forwarding must resume once tokens refill")
+            .unwrap();
+        assert_eq!(&rbuf[..n3], third);
+
+        listener_task.abort();
+        let _ = listener_task.await;
         echo_handle.abort();
     }
 }
