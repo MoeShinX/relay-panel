@@ -22,6 +22,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   `zfs` command is there (the same figures as `zfs list`, snapshots
   included), otherwise by adding up its mounted datasets plus the free space
   they share. Other filesystems are unchanged.
+- **One UDP client could stall every other client on the same port**: a new
+  UDP client's target lookup and connect ran inside the port's single receive
+  loop, so a slow or hanging DNS lookup held up everyone else on that port;
+  likewise a client over its rule's upload limit made the loop wait. Setting
+  up a new UDP session now happens off the receive loop (at most 256 at a time
+  per port, one per client address), its DNS lookup gives up after 5 seconds
+  and moves on to the next target, and the loop never waits on the limiter.
+- **Rate-limit bookkeeping after dropped connections**: a connection that
+  closed while waiting for its turn under a rule's bandwidth limit could leave
+  debt behind that slowed the rule's other connections. Waiting now happens
+  before the bytes are charged, in steps of at most 250 ms, so nothing is
+  charged for data that was never sent.
+- **TCP forwarding could drop a connection on an interrupted system call**
+  (Linux zero-copy path): `splice` now retries on `EINTR`.
+
+### Changed
+
+- **UDP packets over a rule's upload limit are dropped** instead of queued,
+  as a router would. UDP packets a new client sends while its session is
+  still being set up (usually a few milliseconds) are dropped too.
 
 ## [1.3.3] - 2026-11-28
 
