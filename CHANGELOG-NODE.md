@@ -13,6 +13,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [1.3.4] - 2026-12-03
+
+Runs against any current panel (still protocol version 4); the panel does not
+need updating for these fixes.
+
 ### Fixed
 
 - **ZFS pools read as nearly empty**: a pool whose data lives in child

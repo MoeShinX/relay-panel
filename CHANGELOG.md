@@ -10,6 +10,12 @@ independent `v*` / `node-v*` tracks since this release).
 
 ## [Unreleased]
 
+## [1.3.7] - 2026-12-03
+
+Released with node-v1.3.4 (ZFS pool sizing and UDP forwarding fixes, see
+CHANGELOG-NODE.md). Batch-create works with any node version. The config
+protocol and the database are unchanged.
+
 ### Added
 
 - **Batch-create rules**: My Rules has a new *Batch create* button. Paste one
