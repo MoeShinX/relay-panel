@@ -11,6 +11,7 @@ use db::init::{init_db, init_pg, is_postgres_url};
 use db::pg_repo::PgRepository;
 use db::repo::Repository;
 use db::sqlite_repo::SqliteRepository;
+use std::future::IntoFuture;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tower_http::cors::{AllowOrigin, CorsLayer};
@@ -148,12 +149,76 @@ async fn main() {
     let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
     // v1.2.12: connect info gives login/register the TCP peer for their
     // per-IP attempt limit (api::auth_throttle).
-    axum::serve(
+    //
+    // v1.3.8: stop cleanly on SIGTERM / Ctrl+C. In the container the panel is
+    // PID 1, where a signal without a handler is simply ignored, so `docker
+    // stop` used to wait out its 10 s and then SIGKILL mid-request. Now the
+    // listener closes, in-flight requests get up to SHUTDOWN_GRACE to finish,
+    // and the process exits (node WebSockets are dropped; nodes reconnect).
+    let stop = Arc::new(tokio::sync::Notify::new());
+    let server = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
-    .await
-    .unwrap();
+    .with_graceful_shutdown({
+        let stop = stop.clone();
+        async move { stop.notified().await }
+    })
+    .into_future();
+    tokio::pin!(server);
+    tokio::select! {
+        r = &mut server => r.unwrap(),
+        () = shutdown_signal() => {
+            tracing::info!(
+                "shutdown signal received; finishing in-flight requests (up to {}s)",
+                SHUTDOWN_GRACE.as_secs()
+            );
+            stop.notify_one();
+            match tokio::time::timeout(SHUTDOWN_GRACE, &mut server).await {
+                Ok(r) => r.unwrap(),
+                Err(_) => tracing::warn!("requests still running after the grace period; exiting"),
+            }
+        }
+    }
+    tracing::info!("RelayPanel stopped");
+}
+
+/// v1.3.8: how long a shutdown waits for in-flight requests. Below Docker's
+/// default 10 s stop timeout so the panel exits on its own before SIGKILL.
+const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// Resolves on SIGTERM (docker stop, systemd), Ctrl+C, or Ctrl+Break on Windows.
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        if tokio::signal::ctrl_c().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(unix)]
+    let term = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut s) => {
+                s.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    // Windows has no SIGTERM; Ctrl+Break is the closest console equivalent.
+    #[cfg(windows)]
+    let term = async {
+        match tokio::signal::windows::ctrl_break() {
+            Ok(mut s) => {
+                s.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    #[cfg(not(any(unix, windows)))]
+    let term = std::future::pending::<()>();
+    tokio::select! {
+        () = ctrl_c => {}
+        () = term => {}
+    }
 }
 
 /// Open the configured backend, run migrations, and return the repository.
