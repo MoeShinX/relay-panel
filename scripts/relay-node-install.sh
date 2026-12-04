@@ -786,9 +786,11 @@ if [ ! -f "$ENV_FILE" ]; then
 # Every UDP client address holds one socket until it has been idle for 60 s.
 # New sessions beyond this many (all rules together) are refused, so a flood of
 # forged source addresses cannot use up the node's file descriptors and stop
-# every rule. Default: half the file-descriptor limit (32768 with this
-# service's LimitNOFILE=65536). Raise both for very busy UDP forwarding.
-#   UDP_MAX_SESSIONS=32768
+# every rule. TCP and UDP share one budget of file descriptors (the service's
+# LimitNOFILE minus a reserve); UDP may use at most half of it: 30720 sessions
+# with LimitNOFILE=65536. This setting can only LOWER that cap; a larger value
+# is clamped. For more UDP sessions, raise LimitNOFILE in the service file.
+#   UDP_MAX_SESSIONS=30720
 #
 # One source address may hold at most this many UDP sessions (all rules
 # together; IPv6 sources are counted per /64), so a single machine cannot fill
