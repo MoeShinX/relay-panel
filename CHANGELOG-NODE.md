@@ -13,6 +13,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Changed
+
+- **Rate-limit waits are spread out**: connections waiting on the same rule's
+  bandwidth limit all computed the same wake-up time, so they woke together and
+  all but one went straight back to sleep. Each wait now runs a random 0-20%
+  longer, which spreads the wake-ups. The configured limits are unchanged.
+- **Installer**: the `UDP_MAX_SESSIONS` note in a new `relay-node.env` now
+  states the real default (30720 with the service's `LimitNOFILE=65536`) and
+  that the setting can only lower the cap; to allow more sessions, raise
+  `LimitNOFILE`.
+
 ## [1.3.4] - 2026-12-03
 
 Runs against any current panel (still protocol version 4); the panel does not
