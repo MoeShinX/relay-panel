@@ -55,15 +55,32 @@ pub async fn create_user(
 
     let hashed = hash_password(password).map_err(|e| CreateUserError::Hash(e.to_string()))?;
 
-    match db
-        .insert_user_from_plan(username, &hashed, DEFAULT_ADMIN_CREATED_USER_PLAN_ID)
-        .await
-    {
-        Ok(1) => Ok(()),
-        Ok(_) => Err(CreateUserError::DefaultPlanMissing),
-        Err(DbError::UniqueViolation) => Err(CreateUserError::DuplicateUsername),
-        Err(e) => Err(CreateUserError::Database(e)),
+    // Plan 1 first, as always. v1.3.8: plan 1 can be deleted once nothing
+    // references it, which used to break "Add user" for good; fall back to the
+    // public-registration default plan, which cannot be deleted while it is
+    // the default.
+    let inserted = |plan_id: i64| {
+        let hashed = &hashed;
+        async move {
+            match db.insert_user_from_plan(username, hashed, plan_id).await {
+                Ok(1) => Ok(true),
+                Ok(_) => Ok(false), // that plan does not exist
+                Err(DbError::UniqueViolation) => Err(CreateUserError::DuplicateUsername),
+                Err(e) => Err(CreateUserError::Database(e)),
+            }
+        }
+    };
+    if inserted(DEFAULT_ADMIN_CREATED_USER_PLAN_ID).await? {
+        return Ok(());
     }
+    let fallback = crate::service::settings::get_registration_settings(db)
+        .await
+        .map_err(CreateUserError::Database)?
+        .default_registration_plan_id;
+    if fallback != DEFAULT_ADMIN_CREATED_USER_PLAN_ID && inserted(fallback).await? {
+        return Ok(());
+    }
+    Err(CreateUserError::DefaultPlanMissing)
 }
 
 #[cfg(test)]

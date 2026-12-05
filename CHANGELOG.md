@@ -20,6 +20,12 @@ independent `v*` / `node-v*` tracks since this release).
   the end of that window, so the node fetches the final state once. A batch of
   20 rules now reaches a node as 3 pushes instead of 20. Works with every node
   version.
+- **"Add user" failed with "Default plan is missing" after plan 1 was
+  deleted**: users created by an admin always went onto plan 1, and plan 1
+  can be deleted once no user and no registration setting refers to it. They
+  still go onto plan 1 when it exists; otherwise they now go onto the
+  registration default plan (System settings), which cannot be deleted while
+  it is the default.
 - **The panel ignored `docker stop`**: running as the container's first
   process without a signal handler, it never saw SIGTERM, so every stop or
   update waited out Docker's 10 seconds and then killed it mid-request. It now

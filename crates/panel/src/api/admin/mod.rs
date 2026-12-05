@@ -453,6 +453,48 @@ mod tests {
             "traffic_limit must be inherited from plan 1"
         );
 
+        // v1.3.8: with plan 1 deleted, the user lands on the registration
+        // default plan instead of failing.
+        sqlx::query(
+            "INSERT INTO plans (id, name, max_rules, traffic, speed_limit, ip_limit, price)              VALUES (7, 'starter', 9, 1000, 0, 0, 0)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        state
+            .db
+            .set_registration_settings(false, 7, &[7])
+            .await
+            .unwrap();
+        sqlx::query("UPDATE users SET plan_id = 7 WHERE plan_id = 1")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM plans WHERE id = 1")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let Json(fallback) = create_user(
+            AdminOnly { user_id: 1 },
+            State(state.clone()),
+            Json(CreateUserRequest {
+                username: "carol".into(),
+                password: "secret123".into(),
+            }),
+        )
+        .await;
+        assert_eq!(fallback.code, 0, "plan 1 gone: {}", fallback.message);
+        let carol: (Option<i64>, i64) =
+            sqlx::query_as("SELECT plan_id, max_rules FROM users WHERE username = 'carol'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            carol,
+            (Some(7), 9),
+            "falls back to the registration default plan"
+        );
+
         // Duplicate username → 409.
         let Json(dup) = create_user(
             AdminOnly { user_id: 1 },
