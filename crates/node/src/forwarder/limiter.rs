@@ -38,6 +38,25 @@ const BURST_SECS: u64 = 1;
 /// instead of sleeping for long stretches behind cancelled/slow peers.
 const MAX_WAIT_STEP: Duration = Duration::from_millis(250);
 
+/// v1.3.8: a waiter in debt sleeps a random 0-20% longer than the debt needs.
+/// Every waiter on a bucket computes the same wake-up time, so without this
+/// they all wake together, one wins the tokens and the rest go back to sleep
+/// having only fought over the lock.
+const WAIT_JITTER: f64 = 0.2;
+
+/// `wait` stretched by `frac` (0.0..1.0) of `WAIT_JITTER`.
+fn jittered(wait: Duration, frac: f64) -> Duration {
+    wait + wait.mul_f64(WAIT_JITTER * frac.clamp(0.0, 1.0))
+}
+
+/// A uniform-ish fraction in 0.0..1.0. `RandomState::new()` is freshly keyed
+/// on every call, which is plenty for spreading wake-ups (no crate needed).
+fn jitter_fraction() -> f64 {
+    use std::hash::BuildHasher;
+    let h = std::collections::hash_map::RandomState::new().hash_one(std::time::Instant::now());
+    (h >> 11) as f64 / (1u64 << 53) as f64
+}
+
 enum ChargeOutcome {
     /// Tokens were charged and balance stayed >= 0; proceed immediately.
     Ready,
@@ -171,7 +190,7 @@ impl RuleLimiter {
                     return;
                 }
                 ChargeOutcome::WaitBeforeCharge(w) => {
-                    tokio::time::sleep(w).await;
+                    tokio::time::sleep(jittered(w, jitter_fraction())).await;
                 }
             }
         }
@@ -374,6 +393,19 @@ mod tests {
             "cancelled waiters must not leave phantom debt, took {:?}",
             start.elapsed()
         );
+    }
+
+    /// v1.3.8: the debt wait is stretched by at most 20%, never shortened.
+    #[test]
+    fn debt_waits_are_jittered_within_bounds() {
+        let w = Duration::from_millis(200);
+        assert_eq!(jittered(w, 0.0), w);
+        assert_eq!(jittered(w, 1.0), Duration::from_millis(240));
+        assert_eq!(jittered(w, 7.0), Duration::from_millis(240), "clamped");
+        for _ in 0..1000 {
+            let f = jitter_fraction();
+            assert!((0.0..1.0).contains(&f), "{f}");
+        }
     }
 
     /// Non-blocking UDP upload admission: returns immediately without sleeping,

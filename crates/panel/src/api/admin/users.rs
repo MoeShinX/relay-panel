@@ -75,10 +75,12 @@ pub async fn create_user(
         Err(CreateUserError::Hash(e)) => Json(err(500, format!("Failed to hash password: {}", e))),
         Err(CreateUserError::DuplicateUsername) => Json(err(409, "用户名已存在")),
         Err(CreateUserError::DefaultPlanMissing) => {
-            tracing::error!("create_user: default plan 1 is missing; no user created");
+            tracing::error!(
+                "create_user: plan 1 and the registration default plan are both missing; no user created"
+            );
             Json(err(
                 500,
-                "Default plan is missing; contact an administrator",
+                "没有可用的默认套餐：1 号套餐已删除，且「注册默认套餐」也不存在。请先在系统设置里选择一个注册默认套餐。",
             ))
         }
         Err(CreateUserError::Database(e)) => {

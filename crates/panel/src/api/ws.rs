@@ -32,6 +32,63 @@ struct ConnEntry {
 
 const WS_PUSH_BUFFER: usize = 64;
 
+/// The push every config-mutating handler sends. Matched verbatim by the
+/// per-connection coalescer below.
+const CONFIG_CHANGED_MSG: &str = r#"{"type":"config_changed"}"#;
+
+/// v1.3.8: at most one `config_changed` per connection per this window. Every
+/// rule a batch create / import / batch delete touches sends one, and a node
+/// re-fetches its whole config for each it receives, so 50 rules on a 20-node
+/// group used to mean 1,000 config fetches. The first push still goes out at
+/// once; any that arrive inside the window are folded into a single push at
+/// its end, which the node answers with one fetch of the final state.
+const CONFIG_PUSH_COALESCE: Duration = Duration::from_millis(500);
+
+/// A node -> panel frame larger than this is refused. The only frame a node
+/// sends is the live-rate message (well under 1 KiB); the library default
+/// would buffer up to 64 MiB per message.
+const WS_MAX_INBOUND_MESSAGE: usize = 64 * 1024;
+
+/// Per-connection `config_changed` throttle (leading edge + one trailing push).
+/// Pure bookkeeping on explicit instants so it can be unit-tested.
+#[derive(Default)]
+struct ConfigPushCoalescer {
+    last_sent: Option<tokio::time::Instant>,
+    pending: bool,
+}
+
+impl ConfigPushCoalescer {
+    /// A `config_changed` was dequeued at `now`: true = send it right away;
+    /// false = it is folded into the push due at `deadline()`.
+    fn offer(&mut self, now: tokio::time::Instant) -> bool {
+        match self.last_sent {
+            Some(t) if now.saturating_duration_since(t) < CONFIG_PUSH_COALESCE => {
+                self.pending = true;
+                false
+            }
+            _ => {
+                self.last_sent = Some(now);
+                self.pending = false;
+                true
+            }
+        }
+    }
+
+    /// When the folded push is due (None = nothing waiting).
+    fn deadline(&self) -> Option<tokio::time::Instant> {
+        match (self.pending, self.last_sent) {
+            (true, Some(t)) => Some(t + CONFIG_PUSH_COALESCE),
+            _ => None,
+        }
+    }
+
+    /// The folded push went out at `now`.
+    fn flushed(&mut self, now: tokio::time::Instant) {
+        self.pending = false;
+        self.last_sent = Some(now);
+    }
+}
+
 /// v1.2.11: a pushed rate older than this is ignored and the page falls back
 /// to the status report's figure. Three push intervals: one late frame is not
 /// enough to drop a node back to the slow number, a stalled feed is.
@@ -347,9 +404,11 @@ pub async fn node_ws_handler(
     // upgrade handler returns. The pool snapshot is shared read-only.
     let db = state.db.clone();
 
-    ws.on_upgrade(move |socket| {
-        handle_node_ws(socket, group_id, node_id, db, state.node_connections)
-    })
+    ws.max_message_size(WS_MAX_INBOUND_MESSAGE)
+        .max_frame_size(WS_MAX_INBOUND_MESSAGE)
+        .on_upgrade(move |socket| {
+            handle_node_ws(socket, group_id, node_id, db, state.node_connections)
+        })
 }
 
 async fn handle_node_ws(
@@ -387,6 +446,8 @@ async fn handle_node_ws(
     // expected well within this window.
     const READ_TIMEOUT: Duration = Duration::from_secs(120);
     const WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+
+    let mut config_push = ConfigPushCoalescer::default();
 
     // Drive both halves. `receiver.recv()` (wrapped in a timeout) and
     // `push_rx.recv()` borrow different variables, so select! can hold both
@@ -431,7 +492,27 @@ async fn handle_node_ws(
                     // ignore other message types
                 }
             },
+            // v1.3.8: a folded config_changed whose window has ended.
+            _ = tokio::time::sleep_until(
+                config_push.deadline().unwrap_or_else(tokio::time::Instant::now),
+            ), if config_push.deadline().is_some() => {
+                config_push.flushed(tokio::time::Instant::now());
+                if timeout(WRITE_TIMEOUT, sender.send(Message::Text(CONFIG_CHANGED_MSG.into())))
+                    .await
+                    .map_or(true, |r| r.is_err())
+                {
+                    tracing::warn!(
+                        "websocket send failed or timed out: group_id={}, closing",
+                        group_id
+                    );
+                    break;
+                }
+            }
             pushed = push_rx.recv() => match pushed {
+                Some(text) if text == CONFIG_CHANGED_MSG
+                    && !config_push.offer(tokio::time::Instant::now()) => {
+                    // folded into the pending push
+                }
                 Some(text) => {
                     match timeout(WRITE_TIMEOUT, sender.send(Message::Text(text.into()))).await {
                         Ok(Ok(())) => {}
@@ -482,6 +563,38 @@ async fn build_config_snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// v1.3.8: the first config_changed goes out at once; the rest of a burst
+    /// inside the window becomes ONE push at the window's end; after that the
+    /// window restarts from the trailing push.
+    #[test]
+    fn config_pushes_in_a_burst_fold_into_one_trailing_push() {
+        let t0 = tokio::time::Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        let mut c = ConfigPushCoalescer::default();
+
+        assert!(c.offer(t0), "first push is sent immediately");
+        assert_eq!(c.deadline(), None);
+        assert!(!c.offer(ms(100)), "second push inside the window is folded");
+        assert!(!c.offer(ms(300)), "and so is the third");
+        assert_eq!(
+            c.deadline(),
+            Some(ms(500)),
+            "one push due at the window's end"
+        );
+
+        c.flushed(ms(500));
+        assert_eq!(c.deadline(), None);
+        assert!(
+            !c.offer(ms(700)),
+            "a change right after the trailing push waits again"
+        );
+        assert_eq!(c.deadline(), Some(ms(1000)));
+        c.flushed(ms(1000));
+
+        assert!(c.offer(ms(2000)), "a quiet connection sends at once again");
+        assert_eq!(c.deadline(), None);
+    }
 
     /// register() must hand back a receiver that actually receives what
     /// broadcast_all sends. This is the contract every admin mutation

@@ -10,6 +10,35 @@ independent `v*` / `node-v*` tracks since this release).
 
 ## [Unreleased]
 
+### Fixed
+
+- **Batch operations flooded nodes with config re-fetches**: every rule a
+  batch create, import or batch delete touched sent its own "config changed"
+  push, and each node re-fetched its whole config for every one (50 rules on a
+  20-node group meant 1,000 fetches). Pushes to a node are now folded: the first
+  goes out at once, and any that follow within 500 ms become a single push at
+  the end of that window, so the node fetches the final state once. A batch of
+  20 rules now reaches a node as 3 pushes instead of 20. Works with every node
+  version.
+- **"Add user" failed with "Default plan is missing" after plan 1 was
+  deleted**: users created by an admin always went onto plan 1, and plan 1
+  can be deleted once no user and no registration setting refers to it. They
+  still go onto plan 1 when it exists; otherwise they now go onto the
+  registration default plan (System settings), which cannot be deleted while
+  it is the default.
+- **The panel ignored `docker stop`**: running as the container's first
+  process without a signal handler, it never saw SIGTERM, so every stop or
+  update waited out Docker's 10 seconds and then killed it mid-request. It now
+  stops taking new connections on SIGTERM or Ctrl+C, gives requests in progress
+  up to 8 seconds, and exits; nodes reconnect on their own.
+
+### Security
+
+- **Node WebSocket messages are capped at 64 KiB.** The only message a node
+  sends is a small live-rate update; the library default accepted up to 64 MiB
+  per message, which someone holding a group's node token could use to make
+  the panel buffer large amounts of memory.
+
 ## [1.3.7] - 2026-12-03
 
 Released with node-v1.3.4 (ZFS pool sizing and UDP forwarding fixes, see
