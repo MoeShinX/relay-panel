@@ -10,6 +10,12 @@ independent `v*` / `node-v*` tracks since this release).
 
 ## [Unreleased]
 
+## [1.3.8] - 2026-12-08
+
+Released with node-v1.3.5 (rate-limit wait jitter, installer note). All panel
+fixes below work with any node version. The config protocol and the database
+are unchanged.
+
 ### Fixed
 
 - **Batch operations flooded nodes with config re-fetches**: every rule a
