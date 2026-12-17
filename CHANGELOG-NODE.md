@@ -13,6 +13,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [1.3.6] - 2026-12-17
+
+Runs against any current panel (still protocol version 4); the panel does not
+need updating for these changes.
+
 ### Fixed
 
 - **Reconnecting to the panel could stay slow for good**: after a few dropped

@@ -10,6 +10,12 @@ independent `v*` / `node-v*` tracks since this release).
 
 ## [Unreleased]
 
+## [1.3.9] - 2026-12-17
+
+Released with node-v1.3.6 (faster reconnects after the panel comes back, see
+CHANGELOG-NODE.md). Everything below works with any node version. The config
+protocol and the database are unchanged.
+
 ### Added
 
 - **Clear one node's latency history**: Device Groups (the expanded node list)
