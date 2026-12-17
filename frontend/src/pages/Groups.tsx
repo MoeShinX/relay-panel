@@ -585,7 +585,9 @@ export default function Groups() {
                 const clearName = n.label?.trim() || (n.node_id ? n.node_id.slice(0, 8) : '');
                 return (
                   <Space size={4}>
-                    {n.node_id && (
+                    {/* Only where the group monitors latency: elsewhere there is
+                        no history to clear. */}
+                    {n.node_id && (latencyCounts.get(n.group_id) ?? 0) > 0 && (
                       <Popconfirm
                         title={t('latencyClearNodeHistoryConfirm').replace('{name}', clearName)}
                         okText={t('latencyClearHistory')}
@@ -593,7 +595,7 @@ export default function Groups() {
                         okButtonProps={{ danger: true, loading: clearHistoryBusy.has(clearKey) }}
                         onConfirm={() => handleClearNodeLatency(n)}
                       >
-                        <Tooltip title={t('latencyClearNodeHistory')}>
+                        <Tooltip title={t('latencyClearNodeHistory')} placement="left">
                           <Button
                             size="small"
                             type="text"
@@ -616,7 +618,7 @@ export default function Groups() {
                         okButtonProps={{ danger: true }}
                         onConfirm={() => handleRemoveNode(n)}
                       >
-                        <Tooltip title={t('confirmRemoveNode')}>
+                        <Tooltip title={t('confirmRemoveNode')} placement="left">
                           <Button size="small" type="text" danger icon={<DeleteOutlined />} aria-label={t('confirmRemoveNode')} />
                         </Tooltip>
                       </Popconfirm>

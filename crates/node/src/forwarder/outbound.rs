@@ -527,15 +527,16 @@ pub(super) async fn resolve_cached(target: &str) -> std::io::Result<Vec<SocketAd
 
 // ── UDP ──
 
-/// Requested UDP socket buffer size (bytes) for inbound listener sockets, which
-/// aggregate all client traffic on a port. The OS clamps this to
-/// net.core.{r,w}mem_max (best-effort — a failure to set never fails the bind).
-const UDP_INBOUND_BUFFER_BYTES: usize = 4 * 1024 * 1024;
-
-/// Requested UDP socket buffer size (bytes) for per-client outbound session
-/// sockets. Kept compact compared to the shared inbound listener so thousands
-/// of concurrent UDP sessions do not exhaust kernel socket memory on small VPSs.
-const UDP_OUTBOUND_BUFFER_BYTES: usize = 256 * 1024;
+/// v1.0.9: requested UDP socket buffer size (bytes) for both send and receive,
+/// on the shared inbound listener and on each client's outbound session socket
+/// alike. Absorbs bursts / high packet rates so the kernel drops fewer
+/// datagrams. The OS clamps this to net.core.{r,w}mem_max, so requesting more
+/// than the cap is harmless (best-effort — a failure to set never fails the
+/// bind). It is a ceiling, not memory reserved up front: an idle session costs
+/// nothing. Kept at 4 MiB on outbound sockets too, because one UDP session can
+/// carry a whole tunnel (WireGuard, QUIC) and needs the same burst room as a
+/// listener.
+const UDP_SOCKET_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 
 /// Bind a UDP socket for outbound traffic to `target`, in the target's address
 /// family. An IPv4 target binds `{src}:0` when `source_ipv4` is set, otherwise
@@ -563,8 +564,8 @@ pub async fn udp_outbound_socket(
     let sock =
         Socket::new(domain, Type::DGRAM, Some(S2Protocol::UDP)).map_err(OutboundError::Bind)?;
     sock.set_nonblocking(true).map_err(OutboundError::Bind)?;
-    let _ = sock.set_recv_buffer_size(UDP_OUTBOUND_BUFFER_BYTES);
-    let _ = sock.set_send_buffer_size(UDP_OUTBOUND_BUFFER_BYTES);
+    let _ = sock.set_recv_buffer_size(UDP_SOCKET_BUFFER_BYTES);
+    let _ = sock.set_send_buffer_size(UDP_SOCKET_BUFFER_BYTES);
     sock.bind(&bind_addr.into()).map_err(OutboundError::Bind)?;
     let std_sock: std::net::UdpSocket = sock.into();
     UdpSocket::from_std(std_sock).map_err(OutboundError::Bind)
@@ -614,8 +615,8 @@ pub fn bind_udp_socket(ip: IpAddr, port: u16) -> Result<UdpSocket, OutboundError
     sock.set_reuse_address(true).map_err(OutboundError::Bind)?;
     sock.set_nonblocking(true).map_err(OutboundError::Bind)?;
     // v1.0.9: enlarge inbound UDP buffers to absorb bursts (best-effort).
-    let _ = sock.set_recv_buffer_size(UDP_INBOUND_BUFFER_BYTES);
-    let _ = sock.set_send_buffer_size(UDP_INBOUND_BUFFER_BYTES);
+    let _ = sock.set_recv_buffer_size(UDP_SOCKET_BUFFER_BYTES);
+    let _ = sock.set_send_buffer_size(UDP_SOCKET_BUFFER_BYTES);
     sock.bind(&addr.into()).map_err(OutboundError::Bind)?;
     let std_sock: std::net::UdpSocket = sock.into();
     UdpSocket::from_std(std_sock).map_err(OutboundError::Bind)

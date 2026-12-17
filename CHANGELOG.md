@@ -12,32 +12,35 @@ independent `v*` / `node-v*` tracks since this release).
 
 ### Added
 
-- **Clear latency history for a single node**: admins can now clear stored
-  latency history (`latency_minute` and `latency_hourly`) for an individual
-  node without wiping the whole device group, via `DELETE
-  /admin/nodes/{node_id}/latency/history` (with optional `?group_id=`), from
-  either the expanded node list under Device Groups or the single-node latency
-  page. Other nodes' history, group targets, probe intervals, and the node's
-  monitor switch remain untouched, and each clear is recorded in the audit log.
+- **Clear one node's latency history**: Device Groups (the expanded node list)
+  and the node's latency page now have a button that clears that node's latency
+  history in its group, instead of clearing the whole group. Other nodes'
+  history, the group's targets and probe interval, and the node's monitor
+  switch stay as they are; each clear is recorded in the audit log. The button
+  only appears in groups that monitor latency.
 
 ### Fixed
 
-- **Transient DB errors on `/api/v1/node/ws` no longer look like revoked tokens**:
-  `node_ws_handler` previously mapped a database lookup failure to HTTP 401, which
-  caused nodes to enter a 5-minute permanent-error backoff. It now returns HTTP
-  503 (matching `/api/v1/node/config`), and the initial config snapshot send now
-  enforces the same 15 s write timeout as subsequent pushes.
-- **Batch rule creation UX & localization**: network errors during batch rule
-  creation now use the localized i18n string instead of hardcoded English, show
-  live creation progress, and render crisp Ant Design status icons instead of raw
-  emojis.
+- **A database hiccup could park nodes for 5 minutes**: when the panel could
+  not read the database while a node's control connection came in, it answered
+  as if the node's token had been revoked, and the node waited 5 minutes before
+  trying again. It now answers "temporarily unavailable" and the node retries
+  on its normal short backoff. Sending the node its first config on connect
+  also gives up after 15 seconds instead of hanging, like every later push.
+- **Batch create rules**: shows progress while it runs ("Creating: 3 / 20"),
+  marks each result line with a success or failure icon, and the "network
+  error" text is now translated.
 
 ### Changed
 
-- **Panel WebSocket connection limits, SQLite WAL tuning, and explicit body cap**:
-  node control WebSockets are capped at 512 per group / 4,096 total (returning
-  HTTP 429 when exceeded); SQLite WAL now configures `PRAGMA synchronous = NORMAL`;
-  the 2 MiB API body limit is declared explicitly on the router.
+- **Limits on node control connections**: at most 512 per device group and
+  4,096 in total; beyond that a new connection is refused and the node retries
+  later. Normal fleets are far below this; it stops a leaked group token from
+  tying up the panel with idle connections.
+- **SQLite writes less often to disk**: the SQLite database now uses
+  `synchronous=NORMAL` (the usual setting with WAL), which cuts disk syncs on
+  busy panels. A power cut can lose the last moments of writes but cannot
+  corrupt the database. PostgreSQL is unaffected.
 
 ## [1.3.8] - 2026-12-08
 

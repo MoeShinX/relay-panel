@@ -1578,9 +1578,9 @@ const IMPORT_DEFAULTS = {
                   }}
                 >
                   {r.ok ? (
-                    <CheckCircleFilled style={{ color: '#16a34a', flexShrink: 0 }} />
+                    <CheckCircleFilled style={{ color: 'var(--rp-success)', flexShrink: 0 }} />
                   ) : (
-                    <CloseCircleFilled style={{ color: '#dc2626', flexShrink: 0 }} />
+                    <CloseCircleFilled style={{ color: 'var(--rp-danger)', flexShrink: 0 }} />
                   )}
                   <span>{r.text}</span>
                 </div>

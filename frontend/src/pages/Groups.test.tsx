@@ -460,4 +460,35 @@ describe('latency monitoring on the device group page', () => {
       expect(mockDelete).toHaveBeenCalledWith('/admin/nodes/node-alpha-01/latency/history?group_id=2'),
     );
   });
+
+  it('hides the clear-history button in a group that monitors no latency', async () => {
+    const user = userEvent.setup();
+    mockGet.mockImplementation((url: string) => {
+      if (url === '/groups') return Promise.resolve(ok([group({ id: 3, name: 'g3', token: 'tok3'.padEnd(36, 'z') })]));
+      if (url === '/admin/latency/groups') return Promise.resolve(ok([]));
+      if (url === '/nodes') {
+        return Promise.resolve(ok([
+          {
+            group_id: 3,
+            node_id: 'node-beta-01',
+            label: 'JP-Edge',
+            online: false,
+            node_version: '1.3.5',
+            last_seen: '2026-01-01 00:00:00',
+            latency_enabled: true,
+          },
+        ]));
+      }
+      return Promise.resolve(ok([]));
+    });
+
+    render(<Groups />);
+    await screen.findByText('g3');
+    const expandBtn = document.querySelector('.ant-table-row-expand-icon') as HTMLElement;
+    await user.click(expandBtn);
+
+    // The offline node's remove button is there, so the row has rendered.
+    await screen.findByRole('button', { name: 'confirmRemoveNode' });
+    expect(screen.queryByTestId('clear-node-latency-node-beta-01')).toBeNull();
+  });
 });
