@@ -739,7 +739,7 @@ impl NodeMetrics {
             network_interface: RwLock::new(selected),
             last_net: Mutex::new(HashMap::new()),
             last_net_at: Mutex::new(None),
-            disk_collector: crate::disks::DiskCollector::default(),
+            disk_collector: crate::disks::DiskCollector::with_ttl(crate::disks::DISK_CACHE_TTL),
             public_ipv4: RwLock::new(None),
             public_ipv6: RwLock::new(None),
         }

@@ -10,6 +10,25 @@ independent `v*` / `node-v*` tracks since this release).
 
 ## [Unreleased]
 
+### Fixed
+
+- **Transient DB errors on `/api/v1/node/ws` no longer look like revoked tokens**:
+  `node_ws_handler` previously mapped a database lookup failure to HTTP 401, which
+  caused nodes to enter a 5-minute permanent-error backoff. It now returns HTTP
+  503 (matching `/api/v1/node/config`), and the initial config snapshot send now
+  enforces the same 15 s write timeout as subsequent pushes.
+- **Batch rule creation UX & localization**: network errors during batch rule
+  creation now use the localized i18n string instead of hardcoded English, show
+  live creation progress, and render crisp Ant Design status icons instead of raw
+  emojis.
+
+### Changed
+
+- **Panel WebSocket connection limits, SQLite WAL tuning, and explicit body cap**:
+  node control WebSockets are capped at 512 per group / 4,096 total (returning
+  HTTP 429 when exceeded); SQLite WAL now configures `PRAGMA synchronous = NORMAL`;
+  the 2 MiB API body limit is declared explicitly on the router.
+
 ## [1.3.8] - 2026-12-08
 
 Released with node-v1.3.5 (rate-limit wait jitter, installer note). All panel

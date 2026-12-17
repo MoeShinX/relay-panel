@@ -29,19 +29,52 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 #[cfg(test)]
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
 
-/// Derive the WebSocket URL from PANEL_URL.
+/// Derive the WebSocket URL from PANEL_URL (case-insensitive scheme match).
 /// http://ip:port -> ws://ip:port/api/v1/node/ws
 /// https://domain -> wss://domain/api/v1/node/ws
 fn derive_ws_url(panel_url: &str) -> String {
-    let url = panel_url.trim_end_matches('/');
-    if let Some(rest) = url.strip_prefix("https://") {
-        format!("wss://{}/api/v1/node/ws", rest)
-    } else if let Some(rest) = url.strip_prefix("http://") {
-        format!("ws://{}/api/v1/node/ws", rest)
+    let url = panel_url.trim().trim_end_matches('/');
+    if url.len() >= 8 && url[..8].eq_ignore_ascii_case("https://") {
+        format!("wss://{}/api/v1/node/ws", &url[8..])
+    } else if url.len() >= 7 && url[..7].eq_ignore_ascii_case("http://") {
+        format!("ws://{}/api/v1/node/ws", &url[7..])
     } else {
         // No scheme — assume ws://
         format!("ws://{}/api/v1/node/ws", url)
     }
+}
+
+/// If a WebSocket session stays connected at least this long before dropping,
+/// treat the previous reconnect streak as recovered and reset backoff to 1s.
+const HEALTHY_SESSION_THRESHOLD: Duration = Duration::from_secs(15);
+
+/// Apply ±25% jitter to reconnect backoff (`frac` in `0.0..1.0`) so a fleet of
+/// nodes disconnected by a panel restart does not stampede back in lockstep.
+fn jittered_backoff(backoff_secs: u64, frac: f64) -> Duration {
+    let base_ms = backoff_secs.saturating_mul(1000) as f64;
+    let factor = 0.75 + 0.5 * frac.clamp(0.0, 1.0);
+    Duration::from_millis((base_ms * factor).round().max(1.0) as u64)
+}
+
+fn jitter_fraction() -> f64 {
+    use std::hash::BuildHasher;
+    let h = std::collections::hash_map::RandomState::new().hash_one(std::time::Instant::now());
+    (h >> 11) as f64 / (1u64 << 53) as f64
+}
+
+/// Decide the sleep base and next backoff after a transient WS exit.
+/// If the session was established for at least `HEALTHY_SESSION_THRESHOLD`,
+/// reset backoff to 1s instead of reusing a stale 30s ceiling from an old outage.
+fn compute_reconnect_backoff(
+    current_backoff: u64,
+    established_for: Option<Duration>,
+) -> (u64, u64) {
+    let sleep_base = match established_for {
+        Some(d) if d >= HEALTHY_SESSION_THRESHOLD => 1,
+        _ => current_backoff,
+    };
+    let next = (sleep_base * 2).min(30);
+    (sleep_base, next)
 }
 
 /// Longest prefix of `s` that is at most `max_bytes` long and ends on a char
@@ -84,15 +117,20 @@ pub async fn run_ws_loop(
     loop {
         tracing::info!("websocket connecting to {} ...", ws_url);
 
-        let exit = connect_and_run(&ws_url, &config.token, config, manager, node_id, metrics).await;
+        let (exit, established_for) =
+            connect_and_run_tracked(&ws_url, &config.token, config, manager, node_id, metrics)
+                .await;
         match exit {
             WsExit::Disconnected => {
+                let (sleep_base, next_backoff) =
+                    compute_reconnect_backoff(backoff, established_for);
+                let delay = jittered_backoff(sleep_base, jitter_fraction());
                 tracing::warn!(
-                    "websocket disconnected, reconnecting in {} seconds",
-                    backoff
+                    "websocket disconnected, reconnecting in {:.2}s",
+                    delay.as_secs_f64()
                 );
-                tokio::time::sleep(Duration::from_secs(backoff)).await;
-                backoff = (backoff * 2).min(30);
+                tokio::time::sleep(delay).await;
+                backoff = next_backoff;
                 last_permanent_msg = None;
             }
             WsExit::PermanentError(msg) => {
@@ -111,13 +149,16 @@ pub async fn run_ws_loop(
                 // Don't touch `backoff` — it's for transient errors only.
             }
             WsExit::Error(e) => {
+                let (sleep_base, next_backoff) =
+                    compute_reconnect_backoff(backoff, established_for);
+                let delay = jittered_backoff(sleep_base, jitter_fraction());
                 tracing::warn!(
-                    "websocket error: {}, reconnecting in {} seconds",
+                    "websocket error: {}, reconnecting in {:.2}s",
                     e,
-                    backoff
+                    delay.as_secs_f64()
                 );
-                tokio::time::sleep(Duration::from_secs(backoff)).await;
-                backoff = (backoff * 2).min(30);
+                tokio::time::sleep(delay).await;
+                backoff = next_backoff;
                 last_permanent_msg = None;
             }
         }
@@ -182,6 +223,7 @@ fn classify_ws_connect_error(e: tokio_tungstenite::tungstenite::Error) -> WsExit
     }
 }
 
+#[cfg(test)]
 async fn connect_and_run(
     ws_url: &str,
     token: &str,
@@ -190,6 +232,19 @@ async fn connect_and_run(
     node_id: &str,
     metrics: &Arc<NodeMetrics>,
 ) -> WsExit {
+    connect_and_run_tracked(ws_url, token, config, manager, node_id, metrics)
+        .await
+        .0
+}
+
+async fn connect_and_run_tracked(
+    ws_url: &str,
+    token: &str,
+    config: &NodeConfig,
+    manager: &Arc<Mutex<ForwarderManager>>,
+    node_id: &str,
+    metrics: &Arc<NodeMetrics>,
+) -> (WsExit, Option<Duration>) {
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::connect_async;
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -205,7 +260,7 @@ async fn connect_and_run(
     // against the OpenResty reverse proxy. Only add our app-level headers.
     let mut request = match ws_url.into_client_request() {
         Ok(req) => req,
-        Err(e) => return WsExit::Error(format!("request build: {}", e)),
+        Err(e) => return (WsExit::Error(format!("request build: {}", e)), None),
     };
 
     // Authorization: Bearer <token> is REQUIRED by the panel's
@@ -241,10 +296,13 @@ async fn connect_and_run(
         // Transient: retried on the normal backoff, and — unlike the hang it
         // replaces — visible in the log.
         Err(_) => {
-            return WsExit::Error(format!(
-                "connect: no handshake within {}s",
-                CONNECT_TIMEOUT.as_secs()
-            ))
+            return (
+                WsExit::Error(format!(
+                    "connect: no handshake within {}s",
+                    CONNECT_TIMEOUT.as_secs()
+                )),
+                None,
+            )
         }
     };
 
@@ -257,7 +315,7 @@ async fn connect_and_run(
             // v0.4.0: distinguish permanent HTTP errors (426/401/403) from
             // transient ones. tungstenite gives us the HTTP response for non-101
             // upgrades via Error::Http(response).
-            return classify_ws_connect_error(e);
+            return (classify_ws_connect_error(e), None);
         }
     };
 
@@ -291,7 +349,7 @@ async fn connect_and_run(
             msg_result = ws_stream.next() => {
                 let Some(msg_result) = msg_result else {
                     // Stream ended (server closed without a Close frame).
-                    return WsExit::Disconnected;
+                    return (WsExit::Disconnected, Some(session_start.elapsed()));
                 };
                 match msg_result {
                     Ok(Message::Text(text)) => {
@@ -318,7 +376,10 @@ async fn connect_and_run(
                                 }
                                 poller::FetchResult::AuthRejected => {
                                     tracing::warn!("websocket: config fetch rejected auth; closing socket");
-                                    return WsExit::PermanentError("authentication rejected (HTTP 401): invalid or revoked token".into());
+                                    return (
+                                        WsExit::PermanentError("authentication rejected (HTTP 401): invalid or revoked token".into()),
+                                        Some(session_start.elapsed()),
+                                    );
                                 }
                                 poller::FetchResult::Transient => {
                                     tracing::warn!("websocket: config fetch failed transiently; keeping cached config");
@@ -369,8 +430,10 @@ async fn connect_and_run(
                                     restarted
                                 );
                             }
-                        } else if let Ok(dm) =
+                        } else if let Some(dm) =
                             serde_json::from_str::<relay_shared::protocol::DiagnoseRuleMessage>(&text)
+                                .ok()
+                                .filter(|dm| dm.msg_type == "diagnose_rule")
                         {
                             // v0.4.8: rule diagnosis request from the panel.
                             // Run the probe on a detached task so the WS loop
@@ -396,9 +459,11 @@ async fn connect_and_run(
                                 )
                                 .await;
                             });
-                        } else if let Ok(um) = serde_json::from_str::<
+                        } else if let Some(um) = serde_json::from_str::<
                             relay_shared::protocol::UpgradeNodeMessage,
                         >(&text)
+                        .ok()
+                        .filter(|um| um.msg_type == "upgrade_node")
                         {
                             // v1.0.10: directed self-upgrade command. send_node
                             // already routed this to only this node; re-check the
@@ -406,13 +471,13 @@ async fn connect_and_run(
                             // a detached task so the WS loop keeps draining. On
                             // success the task exits the process → systemd restarts
                             // into the new binary; on failure the node keeps running.
-                            if um.msg_type == "upgrade_node" && um.node_id != node_id {
+                            if um.node_id != node_id {
                                 tracing::warn!(
                                     "websocket: ignoring upgrade for {} (I am {})",
                                     um.node_id,
                                     node_id
                                 );
-                            } else if um.msg_type == "upgrade_node" {
+                            } else {
                                 let version = um.version.clone();
                                 tracing::warn!(
                                     "websocket: self-upgrade to v{} requested; starting",
@@ -471,11 +536,14 @@ async fn connect_and_run(
                         // tungstenite auto-responds to server pings with a pong.
                     }
                     Ok(Message::Close(_)) => {
-                        return WsExit::Disconnected;
+                        return (WsExit::Disconnected, Some(session_start.elapsed()));
                     }
                     Ok(_) => {}
                     Err(e) => {
-                        return WsExit::Error(format!("stream: {}", e));
+                        return (
+                            WsExit::Error(format!("stream: {}", e)),
+                            Some(session_start.elapsed()),
+                        );
                     }
                 }
             }
@@ -489,7 +557,10 @@ async fn connect_and_run(
                     let msg = relay_shared::protocol::NodeRateMessage::new(up, down);
                     if let Ok(text) = serde_json::to_string(&msg) {
                         if let Err(e) = ws_stream.send(Message::Text(text.into())).await {
-                            return WsExit::Error(format!("rate send: {}", e));
+                            return (
+                                WsExit::Error(format!("rate send: {}", e)),
+                                Some(session_start.elapsed()),
+                            );
                         }
                     }
                 }
@@ -514,12 +585,15 @@ async fn connect_and_run(
                         "websocket: heartbeat timeout (no pong within {}s), reconnecting",
                         PONG_TIMEOUT.as_secs()
                     );
-                    return WsExit::Disconnected;
+                    return (WsExit::Disconnected, Some(session_start.elapsed()));
                 }
 
                 // Send a fresh Ping and record when we sent it.
                 if let Err(e) = ws_stream.send(Message::Ping(Vec::new().into())).await {
-                    return WsExit::Error(format!("ping send: {}", e));
+                    return (
+                        WsExit::Error(format!("ping send: {}", e)),
+                        Some(session_start.elapsed()),
+                    );
                 }
                 last_ping.store(now, Ordering::Relaxed);
                 tracing::debug!("websocket: ping sent");
@@ -555,6 +629,40 @@ mod tests {
             derive_ws_url("127.0.0.1:18888"),
             "ws://127.0.0.1:18888/api/v1/node/ws"
         );
+        // Mixed-case schemes match main.rs's case-insensitive PANEL_URL handling.
+        assert_eq!(
+            derive_ws_url("HTTPS://panel.example.com/"),
+            "wss://panel.example.com/api/v1/node/ws"
+        );
+        assert_eq!(
+            derive_ws_url("HtTp://127.0.0.1:18888"),
+            "ws://127.0.0.1:18888/api/v1/node/ws"
+        );
+    }
+
+    #[test]
+    fn reconnect_backoff_resets_after_healthy_session_and_jitters_within_bounds() {
+        use super::{compute_reconnect_backoff, jittered_backoff, HEALTHY_SESSION_THRESHOLD};
+        use std::time::Duration;
+
+        // Failed handshake (None) or short drop keeps growing up to 30s.
+        assert_eq!(compute_reconnect_backoff(1, None), (1, 2));
+        assert_eq!(
+            compute_reconnect_backoff(16, Some(Duration::from_secs(2))),
+            (16, 30)
+        );
+        assert_eq!(compute_reconnect_backoff(30, None), (30, 30));
+
+        // Long-lived healthy session resets backoff back to 1s.
+        assert_eq!(
+            compute_reconnect_backoff(30, Some(HEALTHY_SESSION_THRESHOLD)),
+            (1, 2)
+        );
+
+        // ±25% jitter bounds.
+        assert_eq!(jittered_backoff(10, 0.0), Duration::from_millis(7500));
+        assert_eq!(jittered_backoff(10, 0.5), Duration::from_millis(10000));
+        assert_eq!(jittered_backoff(10, 1.0), Duration::from_millis(12500));
     }
 
     /// v1.2.6: THE regression test for a node that sat for days without a

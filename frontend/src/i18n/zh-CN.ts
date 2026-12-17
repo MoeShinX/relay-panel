@@ -171,6 +171,8 @@ export const zhCN = {
   batchCreateRulesPreview: '将创建 {count} 条规则',
   batchCreateRulesDone: '批量创建完成：成功 {ok} 条，失败 {fail} 条',
   batchCreateRulesAutoPort: '自动端口',
+  batchCreateRulesProgress: '正在创建：{done} / {total}',
+  batchCreateRulesNetworkError: '网络错误',
   batchResetTraffic: '清空流量',
   batchResetTrafficConfirm: '清空选中的 {count} 条规则的流量统计？',
   batchResetTrafficDesc: '只把这些规则自己的流量计数归零，不影响用户的已用额度和扣费，流量趋势图也不变。',

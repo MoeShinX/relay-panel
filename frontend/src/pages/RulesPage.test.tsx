@@ -676,4 +676,22 @@ describe('batch create rules', () => {
 
     expect(mockPost).not.toHaveBeenCalled();
   });
+
+  it('uses the localized network error label when a batch request throws', async () => {
+    mockPost.mockReset();
+    mockPost.mockRejectedValueOnce(new Error('offline'));
+    routes({ rules: ok([]), groups: ok([group({ id: 7, name: 'hk-in' })]) });
+
+    const user = userEvent.setup();
+    renderPage();
+    await waitFor(() => expect(screen.getByRole('button', { name: /batchCreateRules/ })).toBeInTheDocument());
+    await user.click(screen.getByRole('button', { name: /batchCreateRules/ }));
+
+    const box = await screen.findByLabelText('batchCreateRulesLabel');
+    await user.click(box);
+    await user.paste('HK-1 198.51.100.1:443');
+    await user.click(screen.getByRole('button', { name: 'create' }));
+
+    expect(await screen.findByText(/HK-1: batchCreateRulesNetworkError/)).toBeInTheDocument();
+  });
 });

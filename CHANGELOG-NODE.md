@@ -13,6 +13,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed
+
+- **WebSocket reconnect backoff reset, jitter, case-insensitive URLs, and frame
+  type checks**: reconnect backoff now resets to 1 s after a healthy session
+  (>= 15 s) and adds ±25% jitter so fleets do not stampede back in lockstep on
+  panel restart; `derive_ws_url` matches `http://` / `https://` case-insensitively;
+  `diagnose_rule` and `upgrade_node` frames explicitly verify `msg_type`.
+
+### Changed
+
+- **Lower UDP per-session kernel buffers and lock-free `last_active` refresh**:
+  per-client outbound UDP sockets now request 256 KiB buffers (keeping 4 MiB on
+  the shared inbound listener), and `UdpSession.last_active` uses an `AtomicU64`
+  so upload and reply hot paths only take shared `DashMap::get` read locks.
+- **60 s cache TTL for disk usage collection**: `DiskCollector` reuses non-empty
+  results for 60 s instead of re-running `statvfs` / `zfs get` on every 10 s
+  status heartbeat.
+
 ## [1.3.5] - 2026-12-08
 
 Runs against any current panel (still protocol version 4); the panel does not

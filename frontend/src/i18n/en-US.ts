@@ -172,6 +172,8 @@ export const enUS: Dict = {
   batchCreateRulesPreview: '{count} rules ready to create',
   batchCreateRulesDone: 'Batch create done: {ok} created, {fail} failed',
   batchCreateRulesAutoPort: 'auto port',
+  batchCreateRulesProgress: 'Creating: {done} / {total}',
+  batchCreateRulesNetworkError: 'Network error',
   batchResetTraffic: 'Reset traffic',
   batchResetTrafficConfirm: "Reset the traffic count of the {count} selected rules?",
   batchResetTrafficDesc: "Only these rules' own counters go to zero. The owners' used quota, billing and the traffic charts are not affected.",

@@ -49,6 +49,11 @@ const CONFIG_PUSH_COALESCE: Duration = Duration::from_millis(500);
 /// would buffer up to 64 MiB per message.
 const WS_MAX_INBOUND_MESSAGE: usize = 64 * 1024;
 
+/// Upper bounds on concurrent node WebSocket connections so a leaked group
+/// token cannot exhaust panel memory with idle upgraded sockets.
+const WS_MAX_CONNS_PER_GROUP: usize = 512;
+const WS_MAX_CONNS_TOTAL: usize = 4096;
+
 /// Per-connection `config_changed` throttle (leading edge + one trailing push).
 /// Pure bookkeeping on explicit instants so it can be unit-tested.
 #[derive(Default)]
@@ -116,30 +121,60 @@ impl NodeConnections {
         Self::default()
     }
 
+    /// Check whether a new WebSocket connection for `group_id` is within the
+    /// per-group and global connection limits (pre-upgrade fast check).
+    pub async fn can_accept(&self, group_id: i64) -> bool {
+        let map = self.inner.read().await;
+        let group_count = map.get(&group_id).map_or(0, HashMap::len);
+        if group_count >= WS_MAX_CONNS_PER_GROUP {
+            return false;
+        }
+        let total: usize = map.values().map(HashMap::len).sum();
+        total < WS_MAX_CONNS_TOTAL
+    }
+
+    /// Register a new connection if within `per_group_cap` and `total_cap`.
+    pub async fn try_register_with_caps(
+        &self,
+        group_id: i64,
+        node_id: Option<String>,
+        per_group_cap: usize,
+        total_cap: usize,
+    ) -> Option<(u64, mpsc::Receiver<String>)> {
+        let mut map = self.inner.write().await;
+        let group_count = map.get(&group_id).map_or(0, HashMap::len);
+        if group_count >= per_group_cap {
+            return None;
+        }
+        let total: usize = map.values().map(HashMap::len).sum();
+        if total >= total_cap {
+            return None;
+        }
+        let conn_id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::channel(WS_PUSH_BUFFER);
+        map.entry(group_id).or_default().insert(
+            conn_id,
+            ConnEntry {
+                tx,
+                node_id,
+                rate: std::sync::Mutex::new(None),
+            },
+        );
+        Some((conn_id, rx))
+    }
+
     /// Register a new connection. Returns (conn_id, receiver) — the caller
     /// owns the receiver and forwards anything it receives to the socket.
     /// `node_id` is the v0.4.14 X-Node-ID (None for older nodes).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub async fn register(
         &self,
         group_id: i64,
         node_id: Option<String>,
     ) -> (u64, mpsc::Receiver<String>) {
-        let conn_id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = mpsc::channel(WS_PUSH_BUFFER);
-        self.inner
-            .write()
+        self.try_register_with_caps(group_id, node_id, usize::MAX, usize::MAX)
             .await
-            .entry(group_id)
-            .or_default()
-            .insert(
-                conn_id,
-                ConnEntry {
-                    tx,
-                    node_id,
-                    rate: std::sync::Mutex::new(None),
-                },
-            );
-        (conn_id, rx)
+            .expect("unbounded registration cannot fail")
     }
 
     /// Remove a connection. Called when the socket task exits.
@@ -376,7 +411,7 @@ pub async fn node_ws_handler(
         Ok(g) => g,
         Err(e) => {
             tracing::error!("node_ws_handler: find_by_token failed: {}", e);
-            None
+            return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
         }
     };
 
@@ -386,6 +421,13 @@ pub async fn node_ws_handler(
     };
 
     let group_id = group.id;
+    if !state.node_connections.can_accept(group_id).await {
+        tracing::warn!(
+            "node_ws_handler: connection limit reached for group_id={}",
+            group_id
+        );
+        return axum::http::StatusCode::TOO_MANY_REQUESTS.into_response();
+    }
     // v0.4.14: optional per-node identity. None for an older node that didn't
     // send X-Node-ID — it still connects and gets config_changed, it just can't
     // be targeted by directed diagnosis.
@@ -427,16 +469,21 @@ async fn handle_node_ws(
     // Split so we can concurrently read ping/close from the socket AND write
     // broadcast pushes from the channel. Both halves borrow independent state.
     let (mut sender, mut receiver) = socket.split();
-    let (conn_id, mut push_rx) = node_connections.register(group_id, node_id).await;
-
-    // Send initial config snapshot so a freshly-connected node has its config
-    // immediately, without waiting for the first HTTP poll. None (DB error) →
-    // skip the push; the node will get its config on the next HTTP poll.
-    if let Some(config) = build_config_snapshot(db.as_ref(), group_id).await {
-        if let Ok(config_json) = serde_json::to_string(&config) {
-            let _ = sender.send(Message::Text(config_json.into())).await;
-        }
-    }
+    let Some((conn_id, mut push_rx)) = node_connections
+        .try_register_with_caps(
+            group_id,
+            node_id,
+            WS_MAX_CONNS_PER_GROUP,
+            WS_MAX_CONNS_TOTAL,
+        )
+        .await
+    else {
+        tracing::warn!(
+            "websocket rejected after upgrade: connection cap reached (group_id={})",
+            group_id
+        );
+        return;
+    };
 
     use tokio::time::{timeout, Duration};
 
@@ -446,6 +493,28 @@ async fn handle_node_ws(
     // expected well within this window.
     const READ_TIMEOUT: Duration = Duration::from_secs(120);
     const WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+
+    // Send initial config snapshot so a freshly-connected node has its config
+    // immediately, without waiting for the first HTTP poll. None (DB error) →
+    // skip the push; the node will get its config on the next HTTP poll.
+    if let Some(config) = build_config_snapshot(db.as_ref(), group_id).await {
+        if let Ok(config_json) = serde_json::to_string(&config) {
+            if timeout(
+                WRITE_TIMEOUT,
+                sender.send(Message::Text(config_json.into())),
+            )
+            .await
+            .map_or(true, |r| r.is_err())
+            {
+                tracing::warn!(
+                    "websocket initial snapshot send failed or timed out: group_id={}, closing",
+                    group_id
+                );
+                node_connections.unregister(group_id, conn_id).await;
+                return;
+            }
+        }
+    }
 
     let mut config_push = ConfigPushCoalescer::default();
 
@@ -845,5 +914,44 @@ mod tests {
             .connected_nodes()
             .await
             .contains(&(2, "gk".to_string())));
+    }
+
+    #[tokio::test]
+    async fn try_register_enforces_per_group_and_total_caps() {
+        let conns = NodeConnections::new();
+        let (c1, _rx1) = conns
+            .try_register_with_caps(1, Some("n1".into()), 2, 3)
+            .await
+            .expect("first in group 1");
+        let (_c2, _rx2) = conns
+            .try_register_with_caps(1, Some("n2".into()), 2, 3)
+            .await
+            .expect("second in group 1");
+        assert!(
+            conns
+                .try_register_with_caps(1, Some("n3".into()), 2, 3)
+                .await
+                .is_none(),
+            "per-group cap must reject 3rd connection in group 1"
+        );
+        let (_c3, _rx3) = conns
+            .try_register_with_caps(2, Some("n4".into()), 2, 3)
+            .await
+            .expect("first in group 2 fits global cap 3");
+        assert!(
+            conns
+                .try_register_with_caps(2, Some("n5".into()), 2, 3)
+                .await
+                .is_none(),
+            "global cap must reject 4th total connection"
+        );
+        conns.unregister(1, c1).await;
+        assert!(
+            conns
+                .try_register_with_caps(1, Some("n6".into()), 2, 3)
+                .await
+                .is_some(),
+            "unregister must free the slot"
+        );
     }
 }

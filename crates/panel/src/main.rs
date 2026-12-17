@@ -72,6 +72,7 @@ async fn main() {
     // `CorsLayer::permissive()`, which let ANY origin call the admin API.
     let mut app = Router::new()
         .nest("/api/v1", api::routes())
+        .layer(axum::extract::DefaultBodyLimit::max(2 * 1024 * 1024))
         .fallback_service(public_dir);
     if !config.cors_origins.is_empty() {
         // v1.2.12: tower-http panics on a wildcard in an origin LIST, so

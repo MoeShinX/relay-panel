@@ -27,6 +27,7 @@ pub async fn init_db(database_url: &str) -> Result<SqlitePool, sqlx::Error> {
     // on every new connection, so they apply pool-wide.
     let opts = SqliteConnectOptions::from_str(database_url)?
         .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+        .synchronous(sqlx::sqlite::SqliteSynchronous::Normal)
         .busy_timeout(std::time::Duration::from_secs(5))
         .create_if_missing(true);
 
