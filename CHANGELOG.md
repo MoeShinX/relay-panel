@@ -10,6 +10,16 @@ independent `v*` / `node-v*` tracks since this release).
 
 ## [Unreleased]
 
+### Added
+
+- **Clear latency history for a single node**: admins can now clear stored
+  latency history (`latency_minute` and `latency_hourly`) for an individual
+  node without wiping the whole device group, via `DELETE
+  /admin/nodes/{node_id}/latency/history` (with optional `?group_id=`), from
+  either the expanded node list under Device Groups or the single-node latency
+  page. Other nodes' history, group targets, probe intervals, and the node's
+  monitor switch remain untouched, and each clear is recorded in the audit log.
+
 ### Fixed
 
 - **Transient DB errors on `/api/v1/node/ws` no longer look like revoked tokens**:

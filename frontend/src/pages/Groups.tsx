@@ -1,5 +1,5 @@
 import { Table, Button, Modal, Drawer, Form, Input, InputNumber, Select, Space, message, Popconfirm, Typography, Tag, Tooltip, Alert, Switch } from 'antd';
-import { PlusOutlined, ReloadOutlined, CopyOutlined, EditOutlined, ClusterOutlined, CodeOutlined, ApiOutlined, SafetyCertificateOutlined, LineChartOutlined, DeleteOutlined } from '@ant-design/icons';
+import { PlusOutlined, ReloadOutlined, CopyOutlined, EditOutlined, ClusterOutlined, CodeOutlined, ApiOutlined, SafetyCertificateOutlined, LineChartOutlined, DeleteOutlined, ClearOutlined } from '@ant-design/icons';
 import { useCallback, useEffect, useState, type ReactNode } from 'react';
 import api from '../api/client';
 import type { ApiEnvelope, DeviceGroup, LatencyGroupCount, User, NodeStatus } from '../api/types';
@@ -57,6 +57,8 @@ export default function Groups() {
   const [latencyCounts, setLatencyCounts] = useState<Map<number, number>>(new Map());
   // The nodes whose latency switch has a request in flight (`group:node`).
   const [latencyBusy, setLatencyBusy] = useState<Set<string>>(new Set());
+  // The nodes whose latency history clear has a request in flight (`group:node`).
+  const [clearHistoryBusy, setClearHistoryBusy] = useState<Set<string>>(new Set());
   // See load(): a failed read must not be shown as an empty group list.
   const [loadFailed, setLoadFailed] = useState(false);
   const [createForm] = Form.useForm();
@@ -483,6 +485,31 @@ export default function Groups() {
     }
   };
 
+  const handleClearNodeLatency = async (n: NodeStatus) => {
+    if (!n.node_id) return;
+    const key = `${n.group_id}:${n.node_id}`;
+    setClearHistoryBusy((s) => new Set(s).add(key));
+    try {
+      const res = await api.delete<unknown, ApiEnvelope<{ deleted: number }>>(
+        `/admin/nodes/${encodeURIComponent(n.node_id)}/latency/history?group_id=${n.group_id}`,
+      );
+      if (res.code !== 0) {
+        message.error(res.message || t('latencyClearFailed'));
+        return;
+      }
+      const count = res.data?.deleted;
+      message.success(
+        count == null
+          ? t('latencyHistoryCleared')
+          : t('latencyHistoryClearedN').replace('{n}', String(count)),
+      );
+    } catch {
+      message.error(t('latencyClearFailed'));
+    } finally {
+      setClearHistoryBusy((s) => { const next = new Set(s); next.delete(key); return next; });
+    }
+  };
+
   // Drop one machine's record from the group (after it was uninstalled, say):
   // the same call as the remove button on Node Status, so the machine leaves
   // both lists. Offered on offline rows only — a running node reports again
@@ -552,19 +579,51 @@ export default function Groups() {
               ) : dash,
             }] : []),
             ...(isAdmin ? [{
-              title: t('actions'), key: 'remove', width: 72,
-              render: (_: unknown, n: NodeStatus) => n.online ? null : (
-                <Popconfirm
-                  title={t('removeNodeTitle')}
-                  description={t('removeNodeHint')}
-                  okText={t('confirmRemoveNode')}
-                  cancelText={t('cancel')}
-                  okButtonProps={{ danger: true }}
-                  onConfirm={() => handleRemoveNode(n)}
-                >
-                  <Button size="small" type="text" danger icon={<DeleteOutlined />} aria-label={t('confirmRemoveNode')} />
-                </Popconfirm>
-              ),
+              title: t('actions'), key: 'remove', width: 96,
+              render: (_: unknown, n: NodeStatus) => {
+                const clearKey = n.node_id ? `${n.group_id}:${n.node_id}` : '';
+                const clearName = n.label?.trim() || (n.node_id ? n.node_id.slice(0, 8) : '');
+                return (
+                  <Space size={4}>
+                    {n.node_id && (
+                      <Popconfirm
+                        title={t('latencyClearNodeHistoryConfirm').replace('{name}', clearName)}
+                        okText={t('latencyClearHistory')}
+                        cancelText={t('cancel')}
+                        okButtonProps={{ danger: true, loading: clearHistoryBusy.has(clearKey) }}
+                        onConfirm={() => handleClearNodeLatency(n)}
+                      >
+                        <Tooltip title={t('latencyClearNodeHistory')}>
+                          <Button
+                            size="small"
+                            type="text"
+                            danger
+                            icon={<ClearOutlined />}
+                            loading={clearHistoryBusy.has(clearKey)}
+                            disabled={clearHistoryBusy.has(clearKey)}
+                            aria-label={t('latencyClearNodeHistory')}
+                            data-testid={`clear-node-latency-${n.node_id}`}
+                          />
+                        </Tooltip>
+                      </Popconfirm>
+                    )}
+                    {!n.online && (
+                      <Popconfirm
+                        title={t('removeNodeTitle')}
+                        description={t('removeNodeHint')}
+                        okText={t('confirmRemoveNode')}
+                        cancelText={t('cancel')}
+                        okButtonProps={{ danger: true }}
+                        onConfirm={() => handleRemoveNode(n)}
+                      >
+                        <Tooltip title={t('confirmRemoveNode')}>
+                          <Button size="small" type="text" danger icon={<DeleteOutlined />} aria-label={t('confirmRemoveNode')} />
+                        </Tooltip>
+                      </Popconfirm>
+                    )}
+                  </Space>
+                );
+              },
             }] : []),
           ]}
         />

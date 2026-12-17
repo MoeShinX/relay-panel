@@ -7797,6 +7797,76 @@ async fn pg_latency_clear_history_removes_only_one_groups_rows() {
     assert_eq!(db.clear_latency_history(2).await.unwrap(), 2);
 }
 
+#[tokio::test]
+async fn pg_latency_clear_node_history_drops_only_that_node_and_group() {
+    let Some(db) = repo("lat_clear_node").await else {
+        return;
+    };
+    pg_seed_group(&db, 1).await;
+    pg_seed_group(&db, 2).await;
+    let a = db
+        .replace_latency_targets(
+            1,
+            "2026-01-01 00:00:00",
+            &[
+                lat_input(None, "A1", "192.0.2.1"),
+                lat_input(None, "A2", "192.0.2.2"),
+            ],
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let b = db
+        .replace_latency_targets(
+            2,
+            "2026-01-01 00:00:00",
+            &[lat_input(None, "B1", "192.0.2.3")],
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    for node in ["n1", "n2"] {
+        db.record_latency_minutes(
+            node,
+            &[
+                lat_row(a[0].id, 36000, 6, 0, 60.0, Some(9.0), Some(11.0)),
+                lat_row(a[1].id, 36000, 6, 0, 60.0, Some(9.0), Some(11.0)),
+            ],
+        )
+        .await
+        .unwrap();
+    }
+    db.record_latency_minutes(
+        "n1",
+        &[lat_row(b[0].id, 36000, 6, 0, 60.0, Some(9.0), Some(11.0))],
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(db.clear_node_latency_history(1, "n1").await.unwrap(), 4);
+    for g in [LatencyGranularity::Minute1, LatencyGranularity::Hour1] {
+        let n1 = db.query_latency_buckets("n1", g, 0, 100_000).await.unwrap();
+        assert_eq!(
+            n1.iter().map(|x| x.target_id).collect::<Vec<_>>(),
+            vec![b[0].id],
+            "only group 2's row survives on n1"
+        );
+        let n2 = db.query_latency_buckets("n2", g, 0, 100_000).await.unwrap();
+        assert_eq!(
+            n2.iter().map(|x| x.target_id).collect::<Vec<_>>(),
+            vec![a[0].id, a[1].id],
+            "other node in the same group is untouched"
+        );
+    }
+    assert_eq!(db.list_latency_targets(1).await.unwrap(), a);
+    assert_eq!(db.clear_node_latency_history(1, "n1").await.unwrap(), 0);
+    assert_eq!(
+        db.clear_node_latency_history(1, "missing").await.unwrap(),
+        0
+    );
+    assert_eq!(db.clear_node_latency_history(99, "n2").await.unwrap(), 0);
+}
+
 /// The newest minute a node reported for one target, from the minute table:
 /// per node, within the window, only the asked-for nodes and target.
 #[tokio::test]

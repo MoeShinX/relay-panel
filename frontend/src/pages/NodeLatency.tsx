@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Alert, Button, Card, Empty, Result, Space, Spin, Tag, Tooltip, Typography } from 'antd';
-import { ArrowLeftOutlined, InfoCircleOutlined } from '@ant-design/icons';
+import { Alert, Button, Card, Empty, message, Popconfirm, Result, Space, Spin, Tag, Tooltip, Typography } from 'antd';
+import { ArrowLeftOutlined, ClearOutlined, InfoCircleOutlined } from '@ant-design/icons';
 import { useNavigate, useParams } from 'react-router-dom';
 import api from '../api/client';
 import type { ApiEnvelope, LatencySeries, LatencySummary, NodeLatencyResponse, NodeStatus } from '../api/types';
@@ -78,6 +78,7 @@ export default function NodeLatency() {
   const [nowSecs, refreshNow] = useNowSecs();
   const [selected, setSelected] = useState<number | null>(null);
   const [node, setNode] = useState<{ name: string; ip: string } | null>(null);
+  const [clearing, setClearing] = useState(false);
   // Only the newest request may write the page: a slow answer for a range the
   // admin has since left must not overwrite the one they are looking at.
   const requestRef = useRef(0);
@@ -268,6 +269,31 @@ export default function NodeLatency() {
     />
   ) : null;
 
+  const handleClearHistory = async () => {
+    if (!nodeId || !data) return;
+    setClearing(true);
+    try {
+      const res = await api.delete<unknown, ApiEnvelope<{ deleted: number }>>(
+        `/admin/nodes/${encodeURIComponent(nodeId)}/latency/history?group_id=${data.group_id}`,
+      );
+      if (res.code !== 0) {
+        message.error(res.message || t('latencyClearFailed'));
+        return;
+      }
+      const count = res.data?.deleted;
+      message.success(
+        count == null
+          ? t('latencyHistoryCleared')
+          : t('latencyHistoryClearedN').replace('{n}', String(count)),
+      );
+      await load(false);
+    } catch {
+      message.error(t('latencyClearFailed'));
+    } finally {
+      setClearing(false);
+    }
+  };
+
   const header = (
     <div className="rp-page-header" style={{ flexWrap: 'wrap', gap: 8 }}>
       <Space wrap size={[12, 8]}>
@@ -298,7 +324,29 @@ export default function NodeLatency() {
           </Tooltip>
         ) : null}
       </Space>
-      <LatencyControls range={range} granularity={granularity} onRange={onRange} onGranularity={setGranularity} />
+      <Space wrap size={[8, 8]}>
+        <LatencyControls range={range} granularity={granularity} onRange={onRange} onGranularity={setGranularity} />
+        {data && data.supported && series.length > 0 && nodeId ? (
+          <Popconfirm
+            title={t('latencyClearNodeHistoryConfirm').replace('{name}', node?.name || nodeId.slice(0, 8))}
+            okText={t('latencyClearHistory')}
+            cancelText={t('cancel')}
+            okButtonProps={{ danger: true, loading: clearing }}
+            onConfirm={handleClearHistory}
+          >
+            <Button
+              size="small"
+              danger
+              icon={<ClearOutlined />}
+              loading={clearing}
+              disabled={clearing}
+              data-testid="latency-clear-node-history"
+            >
+              {t('latencyClearHistory')}
+            </Button>
+          </Popconfirm>
+        ) : null}
+      </Space>
     </div>
   );
 

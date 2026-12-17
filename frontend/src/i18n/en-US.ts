@@ -1000,6 +1000,8 @@ export const enUS: Dict = {
   latencyRemoveTarget: 'Remove target',
   latencyClearHistory: 'Clear history',
   latencyClearHistoryConfirm: 'Clear the latency history of every target and node in this group? Targets and settings are kept. This cannot be undone.',
+  latencyClearNodeHistory: 'Clear node history',
+  latencyClearNodeHistoryConfirm: 'Clear all latency history of node "{name}" in this group? Its monitor switch and group settings are kept. This cannot be undone.',
   latencyHistoryCleared: 'Cleared',
   latencyHistoryClearedN: 'Cleared ({n} rows removed)',
   latencyClearFailed: 'Could not clear the history',

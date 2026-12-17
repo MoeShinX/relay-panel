@@ -998,6 +998,8 @@ export const zhCN = {
   latencyRemoveTarget: '删除目标',
   latencyClearHistory: '清空历史数据',
   latencyClearHistoryConfirm: '清空这个分组所有目标、所有节点的延迟历史？目标和设置保留，无法恢复。',
+  latencyClearNodeHistory: '清空该节点历史数据',
+  latencyClearNodeHistoryConfirm: '清空节点「{name}」在该分组下的所有延迟历史？节点监控开关和分组设置保留，无法恢复。',
   latencyHistoryCleared: '已清空',
   latencyHistoryClearedN: '已清空（{n} 条记录）',
   latencyClearFailed: '清空失败',
