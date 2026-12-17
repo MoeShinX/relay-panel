@@ -350,6 +350,17 @@ pub fn collect_disks() -> Vec<DiskUsage> {
     )
 }
 
+/// How long a finished disk list is reused before running `statvfs` / `zfs get`
+/// again. Disk capacity changes slowly, while status reports run every 10s, so
+/// caching for a minute avoids forking `zfs` on every heartbeat.
+pub const DISK_CACHE_TTL: Duration = Duration::from_secs(60);
+
+#[derive(Default)]
+struct CachedDisks {
+    list: Vec<DiskUsage>,
+    collected_at: Option<std::time::Instant>,
+}
+
 /// Runs the (blocking) disk collection for the status reports without ever
 /// letting more than one run at once.
 ///
@@ -361,7 +372,8 @@ pub fn collect_disks() -> Vec<DiskUsage> {
 #[derive(Clone, Default)]
 pub struct DiskCollector {
     running: Arc<AtomicBool>,
-    last: Arc<Mutex<Vec<DiskUsage>>>,
+    last: Arc<Mutex<CachedDisks>>,
+    ttl: Duration,
 }
 
 /// Clears the running flag when the collection ends, by returning or by
@@ -375,15 +387,34 @@ impl Drop for ClearOnDrop {
 }
 
 impl DiskCollector {
+    /// Create a collector that reuses non-empty finished results for up to `ttl`
+    /// before scheduling another blocking probe.
+    pub fn with_ttl(ttl: Duration) -> Self {
+        Self {
+            running: Arc::new(AtomicBool::new(false)),
+            last: Arc::new(Mutex::new(CachedDisks::default())),
+            ttl,
+        }
+    }
+
     /// The disks for a report: run `collector` on a blocking thread and wait up
-    /// to `deadline` for it, unless a previous run is still going, in which
-    /// case nothing is started. Either way, when the answer is not in time the
-    /// last finished list is returned (empty before the first one).
+    /// to `deadline` for it, unless a fresh cached result is still within `ttl`
+    /// or a previous run is still going, in which case nothing is started.
+    /// Either way, when the answer is not in time the last finished list is
+    /// returned (empty before the first one).
     pub async fn collect(
         &self,
         collector: impl FnOnce() -> Vec<DiskUsage> + Send + 'static,
         deadline: Duration,
     ) -> Vec<DiskUsage> {
+        if !self.ttl.is_zero() {
+            let guard = self.last.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(at) = guard.collected_at {
+                if !guard.list.is_empty() && at.elapsed() < self.ttl {
+                    return guard.list.clone();
+                }
+            }
+        }
         if self
             .running
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -394,7 +425,9 @@ impl DiskCollector {
             let job = tokio::task::spawn_blocking(move || {
                 let _guard = guard;
                 let list = collector();
-                *last.lock().unwrap_or_else(PoisonError::into_inner) = list;
+                let mut state = last.lock().unwrap_or_else(PoisonError::into_inner);
+                state.list = list;
+                state.collected_at = Some(std::time::Instant::now());
             });
             match tokio::time::timeout(deadline, job).await {
                 Ok(Ok(())) => {}
@@ -405,6 +438,7 @@ impl DiskCollector {
         self.last
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+            .list
             .clone()
     }
 
@@ -1125,6 +1159,55 @@ mod tests {
             .collect(|| one_disk("/ok"), Duration::from_secs(5))
             .await;
         assert_eq!(got, one_disk("/ok"));
+    }
+
+    #[tokio::test]
+    async fn cached_list_is_reused_until_ttl_expires() {
+        use std::sync::atomic::AtomicUsize;
+        let collector = DiskCollector::with_ttl(Duration::from_millis(80));
+        let runs = Arc::new(AtomicUsize::new(0));
+
+        let r1 = runs.clone();
+        let first = collector
+            .collect(
+                move || {
+                    r1.fetch_add(1, Ordering::SeqCst);
+                    one_disk("/v1")
+                },
+                Duration::from_secs(5),
+            )
+            .await;
+        assert_eq!(first, one_disk("/v1"));
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+
+        // Within TTL: returns cached list without invoking the collector again.
+        let r2 = runs.clone();
+        let second = collector
+            .collect(
+                move || {
+                    r2.fetch_add(1, Ordering::SeqCst);
+                    one_disk("/v2")
+                },
+                Duration::from_secs(5),
+            )
+            .await;
+        assert_eq!(second, one_disk("/v1"));
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+
+        // Once TTL expires, the next report refreshes.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let r3 = runs.clone();
+        let third = collector
+            .collect(
+                move || {
+                    r3.fetch_add(1, Ordering::SeqCst);
+                    one_disk("/v3")
+                },
+                Duration::from_secs(5),
+            )
+            .await;
+        assert_eq!(third, one_disk("/v3"));
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
     }
 
     /// On Linux the real thing runs. (A container's root is an overlay, which

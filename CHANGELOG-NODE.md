@@ -13,6 +13,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed
+
+- **Reconnecting to the panel could stay slow for good**: after a few dropped
+  control connections the node waited 30 seconds before every later reconnect,
+  even after long healthy stretches. The wait now goes back to 1 second once a
+  connection has stayed up for 15 seconds, and each wait varies by up to ±25%,
+  so a fleet does not reconnect all at once when the panel restarts.
+- **`PANEL_URL` with an upper-case scheme** (`HTTPS://...`): status reports
+  already worked, but the control connection was built from a broken address
+  and never connected, so config pushes, diagnosis and remote upgrades did not
+  reach the node. It now connects like a lower-case URL.
+
+### Changed
+
+- **Disk usage is re-read once a minute** instead of on every status report,
+  so ZFS hosts no longer run `zfs get` every 10 seconds. The panel's disk
+  figures may lag by up to a minute.
+- Internal: UDP sessions record activity without taking a write lock on every
+  packet, and the node checks the message type of diagnose and upgrade
+  commands before acting on them.
+
 ## [1.3.5] - 2026-12-08
 
 Runs against any current panel (still protocol version 4); the panel does not

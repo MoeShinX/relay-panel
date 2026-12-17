@@ -271,10 +271,22 @@ fn note_session_refused(budget: &FdBudget, port: u16) {
     }
 }
 
+/// Monotonic milliseconds since the first call in this process.
+/// Offset by 1_000_000 ms so tests can subtract UDP_SESSION_TIMEOUT safely
+/// without underflowing on a freshly started process.
+fn monotonic_ms() -> u64 {
+    static EPOCH: OnceLock<tokio::time::Instant> = OnceLock::new();
+    let epoch = EPOCH.get_or_init(tokio::time::Instant::now);
+    1_000_000u64.saturating_add(epoch.elapsed().as_millis() as u64)
+}
+
 struct UdpSession {
     /// v1.2.12: carries this session's place under the node-wide cap.
     outbound: Arc<SessionSocket>,
-    last_active: tokio::time::Instant,
+    /// Monotonic timestamp (ms) of last upload or reply packet. Atomic so both
+    /// hot paths refresh it under a shared `DashMap::get` read lock instead of
+    /// taking a per-shard write lock on every datagram.
+    last_active: AtomicU64,
     /// v1.2.12: the session's reply reader waits on the other end. Dropping
     /// this — i.e. the session leaving the map by idle eviction or listener
     /// teardown — stops the reader. Before, eviction only dropped the map
@@ -321,7 +333,9 @@ impl Drop for PendingGuard {
 /// under the limits) closes once the reader lets go.
 fn evict_expired(sessions: &Sessions) -> usize {
     let before = sessions.len();
-    sessions.retain(|_, s| s.last_active.elapsed() < UDP_SESSION_TIMEOUT);
+    let now = monotonic_ms();
+    let timeout_ms = UDP_SESSION_TIMEOUT.as_millis() as u64;
+    sessions.retain(|_, s| now.saturating_sub(s.last_active.load(Ordering::Relaxed)) < timeout_ms);
     // saturating: len() is read across shards without a global lock, so a
     // concurrent insert between the two reads must not underflow usize.
     before.saturating_sub(sessions.len())
@@ -426,10 +440,10 @@ pub async fn serve_udp_listener(
         };
 
         // Fast path: existing session. The session map is a sharded DashMap, so
-        // this per-packet lookup takes only a per-shard lock (sync guard, dropped
-        // before any .await).
-        let existing = sessions.get_mut(&src).map(|mut s| {
-            s.last_active = tokio::time::Instant::now();
+        // this per-packet lookup takes only a shared per-shard read lock (sync
+        // guard, dropped before any .await).
+        let existing = sessions.get(&src).map(|s| {
+            s.last_active.store(monotonic_ms(), Ordering::Relaxed);
             s.outbound.clone()
         });
 
@@ -539,17 +553,17 @@ pub async fn serve_udp_listener(
 
             // Publish via the entry API (per-shard lock, sync — no .await while
             // the guard is held).
-            let now = tokio::time::Instant::now();
+            let now = monotonic_ms();
             let (chosen, reader_stop) = match sessions_c.entry(src) {
-                Entry::Occupied(mut e) => {
-                    e.get_mut().last_active = now;
+                Entry::Occupied(e) => {
+                    e.get().last_active.store(now, Ordering::Relaxed);
                     (e.get().outbound.clone(), None)
                 }
                 Entry::Vacant(e) => {
                     let (stop_tx, stop_rx) = oneshot::channel();
                     e.insert(UdpSession {
                         outbound: outbound.clone(),
-                        last_active: now,
+                        last_active: AtomicU64::new(now),
                         _stop: stop_tx,
                     });
                     (outbound.clone(), Some(stop_rx))
@@ -655,9 +669,9 @@ impl ReplyRelay {
             if sent.is_err() {
                 break;
             }
-            if let Some(mut s) = self.sessions.get_mut(&self.src) {
+            if let Some(s) = self.sessions.get(&self.src) {
                 if Arc::ptr_eq(&s.outbound, &self.outbound) {
-                    s.last_active = tokio::time::Instant::now();
+                    s.last_active.store(monotonic_ms(), Ordering::Relaxed);
                 }
             }
         }
@@ -1070,7 +1084,7 @@ mod tests {
         let (tx, rx) = oneshot::channel();
         let s = UdpSession {
             outbound: outbound.clone(),
-            last_active: tokio::time::Instant::now(),
+            last_active: AtomicU64::new(monotonic_ms()),
             _stop: tx,
         };
         (s, rx)
@@ -1110,7 +1124,7 @@ mod tests {
             src,
             UdpSession {
                 outbound,
-                last_active: tokio::time::Instant::now(),
+                last_active: AtomicU64::new(monotonic_ms()),
                 _stop: tx,
             },
         );
@@ -1289,10 +1303,12 @@ mod tests {
         assert_eq!(count(b), 1);
 
         // 1. Idle eviction: the sweeper's own function drops the entry.
-        let (mut s, _stop) = session(&evictable);
-        s.last_active = tokio::time::Instant::now()
-            .checked_sub(UDP_SESSION_TIMEOUT + Duration::from_secs(1))
-            .expect("the clock has run longer than the session timeout");
+        let (s, _stop) = session(&evictable);
+        s.last_active.store(
+            monotonic_ms()
+                .saturating_sub((UDP_SESSION_TIMEOUT + Duration::from_secs(1)).as_millis() as u64),
+            Ordering::Relaxed,
+        );
         sessions.insert(at(40001), s);
         drop(evictable);
         assert_eq!(count(a), 3, "still counted while the entry is in the map");

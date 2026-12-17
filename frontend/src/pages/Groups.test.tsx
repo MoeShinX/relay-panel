@@ -423,4 +423,72 @@ describe('latency monitoring on the device group page', () => {
     expect(mockPut.mock.calls[0][0]).toBe('/admin/groups/1/latency/config');
     await waitFor(() => expect(screen.getByTestId('latency-config-1')).toHaveTextContent('latencyMonitor (1)'));
   });
+
+  it('lets an admin clear one node\'s latency history from the expanded node table', async () => {
+    const user = userEvent.setup();
+    mockGet.mockImplementation((url: string) => {
+      if (url === '/groups') return Promise.resolve(ok([group({ id: 2, name: 'g2', token: 'tok2'.padEnd(36, 'y') })]));
+      if (url === '/admin/latency/groups') return Promise.resolve(ok([{ group_id: 2, targets: 3 }]));
+      if (url === '/nodes') {
+        return Promise.resolve(ok([
+          {
+            group_id: 2,
+            node_id: 'node-alpha-01',
+            label: 'HK-Edge',
+            online: true,
+            node_version: '1.3.5',
+            last_seen: '2026-01-01 00:00:00',
+            latency_enabled: true,
+          },
+        ]));
+      }
+      return Promise.resolve(ok([]));
+    });
+    mockDelete.mockResolvedValue(ok({ deleted: 12 }));
+
+    render(<Groups />);
+    await screen.findByText('g2');
+    const expandBtn = document.querySelector('.ant-table-row-expand-icon') as HTMLElement;
+    await user.click(expandBtn);
+
+    const clearBtn = await screen.findByTestId('clear-node-latency-node-alpha-01');
+    await user.click(clearBtn);
+    const pop = (await screen.findByText('latencyClearNodeHistoryConfirm')).closest('.ant-popover') as HTMLElement;
+    await user.click(within(pop).getByRole('button', { name: /latencyClearHistory/ }));
+
+    await waitFor(() =>
+      expect(mockDelete).toHaveBeenCalledWith('/admin/nodes/node-alpha-01/latency/history?group_id=2'),
+    );
+  });
+
+  it('hides the clear-history button in a group that monitors no latency', async () => {
+    const user = userEvent.setup();
+    mockGet.mockImplementation((url: string) => {
+      if (url === '/groups') return Promise.resolve(ok([group({ id: 3, name: 'g3', token: 'tok3'.padEnd(36, 'z') })]));
+      if (url === '/admin/latency/groups') return Promise.resolve(ok([]));
+      if (url === '/nodes') {
+        return Promise.resolve(ok([
+          {
+            group_id: 3,
+            node_id: 'node-beta-01',
+            label: 'JP-Edge',
+            online: false,
+            node_version: '1.3.5',
+            last_seen: '2026-01-01 00:00:00',
+            latency_enabled: true,
+          },
+        ]));
+      }
+      return Promise.resolve(ok([]));
+    });
+
+    render(<Groups />);
+    await screen.findByText('g3');
+    const expandBtn = document.querySelector('.ant-table-row-expand-icon') as HTMLElement;
+    await user.click(expandBtn);
+
+    // The offline node's remove button is there, so the row has rendered.
+    await screen.findByRole('button', { name: 'confirmRemoveNode' });
+    expect(screen.queryByTestId('clear-node-latency-node-beta-01')).toBeNull();
+  });
 });

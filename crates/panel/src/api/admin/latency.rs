@@ -135,6 +135,75 @@ pub async fn delete_group_latency_history(
     }
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub struct DeleteNodeLatencyHistoryQuery {
+    pub group_id: Option<i64>,
+}
+
+/// Delete the latency history (minute and hourly rows) of one node for every
+/// target of its group. Other nodes' history, the group's targets and probe
+/// interval, this node's on/off switch and what it reported it cannot probe
+/// all stay as they are.
+pub async fn delete_node_latency_history(
+    admin: AdminOnly,
+    State(state): State<AppState>,
+    Path(node_id): Path<String>,
+    Query(q): Query<DeleteNodeLatencyHistoryQuery>,
+) -> Json<ApiResponse<ClearedLatencyHistory>> {
+    let node_id = node_id.trim();
+    if node_id.is_empty() || node_id.contains(':') {
+        return Json(err(400, "无效的节点 ID"));
+    }
+    let db = state.db.as_ref();
+    let group_id = if let Some(gid) = q.group_id {
+        let status_key = format!("node_status:{}:{}", gid, node_id);
+        match db.get(&status_key).await {
+            Ok(Some(_)) => gid,
+            Ok(None) => return Json(err(404, "节点不存在")),
+            Err(e) => {
+                tracing::error!("delete_node_latency_history: status lookup failed: {}", e);
+                return Json(err(500, "数据库错误"));
+            }
+        }
+    } else {
+        match latency::find_node_status(db, node_id).await {
+            Ok(Some((gid, _))) => gid,
+            Ok(None) => return Json(err(404, "节点不存在")),
+            Err(e) => {
+                tracing::error!("delete_node_latency_history: status lookup failed: {}", e);
+                return Json(err(500, "数据库错误"));
+            }
+        }
+    };
+    match db.clear_node_latency_history(group_id, node_id).await {
+        Ok(deleted) => {
+            let group_label = crate::service::audit::group_label(&state, group_id).await;
+            let label_key = format!("node_label:{}:{}", group_id, node_id);
+            let node_display = match db.get(&label_key).await {
+                Ok(Some(lbl)) if !lbl.trim().is_empty() => format!("{} ({})", lbl.trim(), node_id),
+                _ => node_id.to_string(),
+            };
+            crate::service::audit::record(
+                &state,
+                Some(admin.user_id),
+                "clear_latency_history",
+                "node",
+                node_id,
+                &format!(
+                    "分组 {} / 节点 {} / 清空延迟历史（{} 条）",
+                    group_label, node_display, deleted
+                ),
+            )
+            .await;
+            Json(ApiResponse::success(ClearedLatencyHistory { deleted }))
+        }
+        Err(e) => {
+            tracing::error!("delete_node_latency_history: db error: {}", e);
+            Json(err(500, "数据库错误"))
+        }
+    }
+}
+
 /// Every group that has targets, with how many: what the node-status page
 /// needs to decide where to show the monitor button and icon.
 pub async fn get_latency_groups(
@@ -641,6 +710,7 @@ mod tests {
             ("DELETE", "/admin/groups/5/latency/history"),
             ("GET", "/admin/latency/groups"),
             ("GET", "/admin/nodes/n1/latency"),
+            ("DELETE", "/admin/nodes/n1/latency/history"),
         ] {
             assert_eq!(
                 status_of(&state, method, uri, &bob, body).await,
@@ -1642,6 +1712,164 @@ mod tests {
 
         // nothing left to clear: harmless, reports zero
         let Json(r) = delete_group_latency_history(admin(), State(state.clone()), Path(5)).await;
+        assert_eq!((r.code, r.data.unwrap().deleted), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn clear_node_history_drops_only_that_node_and_is_audited() {
+        let (state, pool) = test_state().await;
+        seed_group(&pool, 5, "in").await;
+        seed_group(&pool, 6, "in").await;
+        let a = save_ids(
+            &state,
+            5,
+            vec![
+                target("A1", "192.0.2.1", Some(443)),
+                target("A2", "192.0.2.2", Some(443)),
+            ],
+        )
+        .await;
+        let b = save_ids(&state, 6, vec![target("B1", "192.0.2.3", Some(443))]).await;
+        add_status(&state, 5, "n1", "1.2.12", &[a[0]]).await;
+        add_status(&state, 5, "n2", "1.2.12", &[]).await;
+        add_status(&state, 6, "n1", "1.2.12", &[]).await;
+        state.db.set("node_label:5:n1", "HK-Edge-1").await.unwrap();
+        state.db.set("latency_off:5:n1", "1").await.unwrap();
+        let status_before = state.db.get("node_status:5:n1").await.unwrap();
+
+        let t = minute_now(2);
+        for node in ["n1", "n2"] {
+            state
+                .db
+                .record_latency_minutes(node, &[row(a[0], t, 0, 10.0), row(a[1], t, 0, 12.0)])
+                .await
+                .unwrap();
+        }
+        state
+            .db
+            .record_latency_minutes("n1", &[row(b[0], t, 0, 20.0)])
+            .await
+            .unwrap();
+        let targets_before = state.db.list_latency_targets(5).await.unwrap();
+
+        // invalid node_id: 400
+        let Json(r) = delete_node_latency_history(
+            admin(),
+            State(state.clone()),
+            Path("bad:id".into()),
+            Query(DeleteNodeLatencyHistoryQuery::default()),
+        )
+        .await;
+        assert_eq!(r.code, 400);
+
+        // unknown node or wrong group: 404, nothing deleted, nothing audited
+        let Json(r) = delete_node_latency_history(
+            admin(),
+            State(state.clone()),
+            Path("missing".into()),
+            Query(DeleteNodeLatencyHistoryQuery::default()),
+        )
+        .await;
+        assert_eq!(r.code, 404);
+        let Json(r) = delete_node_latency_history(
+            admin(),
+            State(state.clone()),
+            Path("n2".into()),
+            Query(DeleteNodeLatencyHistoryQuery { group_id: Some(6) }),
+        )
+        .await;
+        assert_eq!(r.code, 404);
+        assert_eq!(
+            state
+                .db
+                .count_audit_log(Some("clear_latency_history"))
+                .await
+                .unwrap(),
+            0
+        );
+
+        // Clear n1 in group 5 only -> 2 targets x (minute + hourly) = 4 rows
+        let Json(r) = delete_node_latency_history(
+            admin(),
+            State(state.clone()),
+            Path("n1".into()),
+            Query(DeleteNodeLatencyHistoryQuery { group_id: Some(5) }),
+        )
+        .await;
+        assert_eq!(r.code, 0, "{}", r.message);
+        assert_eq!(r.data.unwrap().deleted, 4);
+
+        // n1's group 6 row survives; n2's group 5 rows survive
+        for g in [LatencyGranularity::Minute1, LatencyGranularity::Hour1] {
+            let n1_left = state
+                .db
+                .query_latency_buckets("n1", g, 0, i64::MAX)
+                .await
+                .unwrap();
+            assert_eq!(
+                n1_left.iter().map(|x| x.target_id).collect::<Vec<_>>(),
+                vec![b[0]],
+                "group 6 history on n1 survives ({g:?})"
+            );
+            let n2_left = state
+                .db
+                .query_latency_buckets("n2", g, 0, i64::MAX)
+                .await
+                .unwrap();
+            assert_eq!(
+                n2_left.iter().map(|x| x.target_id).collect::<Vec<_>>(),
+                vec![a[0], a[1]],
+                "other node n2 in group 5 survives ({g:?})"
+            );
+        }
+
+        // targets, switch, and status stay untouched
+        assert_eq!(
+            state.db.list_latency_targets(5).await.unwrap(),
+            targets_before
+        );
+        assert_eq!(
+            state.db.get("latency_off:5:n1").await.unwrap().as_deref(),
+            Some("1")
+        );
+        assert_eq!(
+            state.db.get("node_status:5:n1").await.unwrap(),
+            status_before
+        );
+
+        // audit entry names the node label and group
+        let (target_type, detail): (String, String) = sqlx::query_as(
+            "SELECT target_type, detail FROM audit_log WHERE action = 'clear_latency_history'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(target_type, "node");
+        assert!(
+            detail.contains("group-5")
+                && detail.contains("HK-Edge-1")
+                && detail.contains("清空延迟历史"),
+            "{detail}"
+        );
+
+        // clearing n2 without explicit group_id resolves via find_node_status
+        let Json(r) = delete_node_latency_history(
+            admin(),
+            State(state.clone()),
+            Path("n2".into()),
+            Query(DeleteNodeLatencyHistoryQuery::default()),
+        )
+        .await;
+        assert_eq!((r.code, r.data.unwrap().deleted), (0, 4));
+
+        // repeating is harmless and returns 0
+        let Json(r) = delete_node_latency_history(
+            admin(),
+            State(state.clone()),
+            Path("n2".into()),
+            Query(DeleteNodeLatencyHistoryQuery { group_id: Some(5) }),
+        )
+        .await;
         assert_eq!((r.code, r.data.unwrap().deleted), (0, 0));
     }
 

@@ -10,6 +10,38 @@ independent `v*` / `node-v*` tracks since this release).
 
 ## [Unreleased]
 
+### Added
+
+- **Clear one node's latency history**: Device Groups (the expanded node list)
+  and the node's latency page now have a button that clears that node's latency
+  history in its group, instead of clearing the whole group. Other nodes'
+  history, the group's targets and probe interval, and the node's monitor
+  switch stay as they are; each clear is recorded in the audit log. The button
+  only appears in groups that monitor latency.
+
+### Fixed
+
+- **A database hiccup could park nodes for 5 minutes**: when the panel could
+  not read the database while a node's control connection came in, it answered
+  as if the node's token had been revoked, and the node waited 5 minutes before
+  trying again. It now answers "temporarily unavailable" and the node retries
+  on its normal short backoff. Sending the node its first config on connect
+  also gives up after 15 seconds instead of hanging, like every later push.
+- **Batch create rules**: shows progress while it runs ("Creating: 3 / 20"),
+  marks each result line with a success or failure icon, and the "network
+  error" text is now translated.
+
+### Changed
+
+- **Limits on node control connections**: at most 512 per device group and
+  4,096 in total; beyond that a new connection is refused and the node retries
+  later. Normal fleets are far below this; it stops a leaked group token from
+  tying up the panel with idle connections.
+- **SQLite writes less often to disk**: the SQLite database now uses
+  `synchronous=NORMAL` (the usual setting with WAL), which cuts disk syncs on
+  busy panels. A power cut can lose the last moments of writes but cannot
+  corrupt the database. PostgreSQL is unaffected.
+
 ## [1.3.8] - 2026-12-08
 
 Released with node-v1.3.5 (rate-limit wait jitter, installer note). All panel

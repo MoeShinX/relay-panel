@@ -1369,6 +1369,16 @@ pub trait LatencyRepository: Send + Sync {
     /// group or one with no history).
     async fn clear_latency_history(&self, group_id: i64) -> Result<u64, DbError>;
 
+    /// Delete every minute and hourly row of one node for every target of one
+    /// device group, in one transaction. Other nodes' history, the targets,
+    /// the interval and this node's monitor switch stay. Returns the rows
+    /// deleted (zero when the node has no history in that group).
+    async fn clear_node_latency_history(
+        &self,
+        group_id: i64,
+        node_id: &str,
+    ) -> Result<u64, DbError>;
+
     /// Delete minute rows older than `minute_before` and hourly rows older
     /// than `hourly_before` (unix seconds). Returns rows deleted. The sweeper
     /// is the only thing that removes them (no FK on node_id).

@@ -527,10 +527,15 @@ pub(super) async fn resolve_cached(target: &str) -> std::io::Result<Vec<SocketAd
 
 // ── UDP ──
 
-/// v1.0.9: requested UDP socket buffer size (bytes) for both send and receive.
-/// Absorbs bursts / high packet rates so the kernel drops fewer datagrams. The
-/// OS clamps this to net.core.{r,w}mem_max, so requesting more than the cap is
-/// harmless (best-effort — a failure to set never fails the bind).
+/// v1.0.9: requested UDP socket buffer size (bytes) for both send and receive,
+/// on the shared inbound listener and on each client's outbound session socket
+/// alike. Absorbs bursts / high packet rates so the kernel drops fewer
+/// datagrams. The OS clamps this to net.core.{r,w}mem_max, so requesting more
+/// than the cap is harmless (best-effort — a failure to set never fails the
+/// bind). It is a ceiling, not memory reserved up front: an idle session costs
+/// nothing. Kept at 4 MiB on outbound sockets too, because one UDP session can
+/// carry a whole tunnel (WireGuard, QUIC) and needs the same burst room as a
+/// listener.
 const UDP_SOCKET_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 
 /// Bind a UDP socket for outbound traffic to `target`, in the target's address
@@ -556,8 +561,6 @@ pub async fn udp_outbound_socket(
             SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
         ),
     };
-    // v1.0.9: build via socket2 so we can enlarge the send/recv buffers before
-    // the socket goes live.
     let sock =
         Socket::new(domain, Type::DGRAM, Some(S2Protocol::UDP)).map_err(OutboundError::Bind)?;
     sock.set_nonblocking(true).map_err(OutboundError::Bind)?;

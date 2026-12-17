@@ -494,6 +494,28 @@ impl LatencyRepository for SqliteRepository {
         Ok(deleted)
     }
 
+    async fn clear_node_latency_history(
+        &self,
+        group_id: i64,
+        node_id: &str,
+    ) -> Result<u64, DbError> {
+        let mut tx = self.begin_write().await?;
+        let mut deleted = 0;
+        for table in ["latency_minute", "latency_hourly"] {
+            deleted += sqlx::query(&format!(
+                "DELETE FROM {table} WHERE node_id = ? AND target_id IN
+                 (SELECT id FROM latency_targets WHERE group_id = ?)"
+            ))
+            .bind(node_id)
+            .bind(group_id)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        }
+        tx.commit().await?;
+        Ok(deleted)
+    }
+
     async fn prune_latency_history(
         &self,
         minute_before: i64,

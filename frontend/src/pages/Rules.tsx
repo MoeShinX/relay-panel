@@ -1,6 +1,6 @@
 import { Table, Button, Modal, Form, Input, InputNumber, Select, Space, message, Popconfirm, Tag, Alert, Typography, Dropdown, Switch, Tabs, Spin, Tooltip } from 'antd';
 import type { MenuProps } from 'antd';
-import { PlusOutlined, ReloadOutlined, EditOutlined, ApiOutlined, CopyOutlined, DownloadOutlined, UploadOutlined, PauseCircleOutlined, PlayCircleOutlined, DeleteOutlined, ArrowUpOutlined, ArrowDownOutlined, MedicineBoxOutlined, QuestionCircleOutlined, ThunderboltOutlined, SearchOutlined } from '@ant-design/icons';
+import { PlusOutlined, ReloadOutlined, EditOutlined, ApiOutlined, CopyOutlined, DownloadOutlined, UploadOutlined, PauseCircleOutlined, PlayCircleOutlined, DeleteOutlined, ArrowUpOutlined, ArrowDownOutlined, MedicineBoxOutlined, QuestionCircleOutlined, ThunderboltOutlined, SearchOutlined, CheckCircleFilled, CloseCircleFilled } from '@ant-design/icons';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import api from '../api/client';
@@ -139,6 +139,7 @@ export default function Rules() {
   const [batchProtocol, setBatchProtocol] = useState<'tcp_udp' | 'tcp' | 'udp'>('tcp_udp');
   const [batchText, setBatchText] = useState('');
   const [batchCreating, setBatchCreating] = useState(false);
+  const [batchProgress, setBatchProgress] = useState<{ done: number; total: number } | null>(null);
   const [batchResults, setBatchResults] = useState<{ ok: boolean; text: string }[] | null>(null);
   const [editing, setEditing] = useState<ForwardRule | null>(null);
   const [loading, setLoading] = useState(false);
@@ -545,9 +546,11 @@ const IMPORT_DEFAULTS = {
       return;
     }
     setBatchCreating(true);
+    setBatchProgress({ done: 0, total: entries.length });
     const results: { ok: boolean; text: string }[] = [];
     try {
-      for (const entry of entries) {
+      for (let i = 0; i < entries.length; i++) {
+        const entry = entries[i];
         const destText = formatTargetHostPort(entry.host, entry.port);
         const portText = entry.listen_port != null ? `:${entry.listen_port}` : t('batchCreateRulesAutoPort');
         try {
@@ -564,16 +567,18 @@ const IMPORT_DEFAULTS = {
             targets: [{ host: entry.host, port: entry.port, enabled: true }],
             owner_uid: filterOwnerUid ?? undefined,
           });
-          if (res.code === 0) results.push({ ok: true, text: `✅ ${entry.name} (${portText}) → ${destText}` });
-          else results.push({ ok: false, text: `❌ ${entry.name}: ${res.message}` });
+          if (res.code === 0) results.push({ ok: true, text: `${entry.name} (${portText}) → ${destText}` });
+          else results.push({ ok: false, text: `${entry.name}: ${res.message}` });
         } catch {
-          results.push({ ok: false, text: `❌ ${entry.name}: network error` });
+          results.push({ ok: false, text: `${entry.name}: ${t('batchCreateRulesNetworkError')}` });
         }
+        setBatchProgress({ done: i + 1, total: entries.length });
       }
       setBatchResults(results);
       load();
     } finally {
       setBatchCreating(false);
+      setBatchProgress(null);
     }
   };
   const handleUpdate = async (values: {
@@ -1539,6 +1544,15 @@ const IMPORT_DEFAULTS = {
                 )}
               </div>
             )}
+            {batchCreating && batchProgress && (
+              <div style={{ marginTop: 8 }} aria-live="polite">
+                <Text type="secondary" style={{ fontSize: 12.5 }}>
+                  {t('batchCreateRulesProgress')
+                    .replace('{done}', String(batchProgress.done))
+                    .replace('{total}', String(batchProgress.total))}
+                </Text>
+              </div>
+            )}
           </>
         ) : (
           <div aria-live="polite" aria-label={t('batchCreateRulesTitle')}>
@@ -1552,7 +1566,24 @@ const IMPORT_DEFAULTS = {
             />
             <div style={{ maxHeight: 300, overflowY: 'auto' }}>
               {batchResults.map((r, i) => (
-                <div key={i} style={{ fontFamily: 'var(--rp-font-mono)', fontSize: 13, lineHeight: 1.8 }}>{r.text}</div>
+                <div
+                  key={i}
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 8,
+                    fontFamily: 'var(--rp-font-mono)',
+                    fontSize: 13,
+                    lineHeight: 1.8,
+                  }}
+                >
+                  {r.ok ? (
+                    <CheckCircleFilled style={{ color: 'var(--rp-success)', flexShrink: 0 }} />
+                  ) : (
+                    <CloseCircleFilled style={{ color: 'var(--rp-danger)', flexShrink: 0 }} />
+                  )}
+                  <span>{r.text}</span>
+                </div>
               ))}
             </div>
           </div>

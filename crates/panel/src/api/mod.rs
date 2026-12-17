@@ -313,6 +313,12 @@ pub fn routes() -> Router<AppState> {
             "/admin/nodes/{node_id}/latency",
             axum::routing::get(admin::get_node_latency),
         )
+        // Clear one node's latency history within its group; other nodes and
+        // group settings stay.
+        .route(
+            "/admin/nodes/{node_id}/latency/history",
+            axum::routing::delete(admin::delete_node_latency_history),
+        )
         // Stats & monitoring
         .route("/stats", axum::routing::get(stats::get_stats))
         // v1.2.0: traffic-history chart data. Owner-scoped inside the handler

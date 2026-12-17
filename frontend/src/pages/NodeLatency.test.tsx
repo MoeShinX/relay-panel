@@ -2,8 +2,8 @@ import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
 import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
 
-const { mockGet } = vi.hoisted(() => ({ mockGet: vi.fn() }));
-vi.mock('../api/client', () => ({ default: { get: mockGet } }));
+const { mockGet, mockDelete } = vi.hoisted(() => ({ mockGet: vi.fn(), mockDelete: vi.fn() }));
+vi.mock('../api/client', () => ({ default: { get: mockGet, delete: mockDelete } }));
 // The shared test setup stubs the chart as an empty component; here it also
 // reports what it was asked to draw, so the page's choices can be asserted.
 vi.mock('@ant-design/charts', () => ({
@@ -988,5 +988,43 @@ describe('NodeLatency slow handshakes', () => {
     expect(screen.getByTestId('latency-card-2')).not.toHaveTextContent('latencyCardFailed');
     expect(screen.getByTestId('strip-row-1')).toHaveTextContent('latencyStripsFailed');
     expect(screen.getByTestId('strip-row-2')).toHaveTextContent('latencyStripsLoss');
+  });
+});
+
+describe('NodeLatency clear single-node history', () => {
+  it('clears this node\'s history after confirmation and reloads the page', async () => {
+    mockDelete.mockReset();
+    mockDelete.mockResolvedValue(ok({ deleted: 6 }));
+    serve(() => ok(response()));
+    renderPage();
+    await flush();
+
+    const beforeGets = latencyCalls().length;
+    fireEvent.click(screen.getByTestId('latency-clear-node-history'));
+    await flush();
+    const pop = screen.getByText('latencyClearNodeHistoryConfirm').closest('.ant-popover') as HTMLElement;
+    fireEvent.click(within(pop).getByRole('button', { name: /latencyClearHistory/ }));
+    await flush();
+
+    expect(mockDelete).toHaveBeenCalledWith('/admin/nodes/n1/latency/history?group_id=7');
+    expect(latencyCalls().length).toBe(beforeGets + 1);
+  });
+
+  it('does not reload when clearing fails', async () => {
+    mockDelete.mockReset();
+    mockDelete.mockResolvedValue({ code: 500, message: 'boom', data: null });
+    serve(() => ok(response()));
+    renderPage();
+    await flush();
+
+    const beforeGets = latencyCalls().length;
+    fireEvent.click(screen.getByTestId('latency-clear-node-history'));
+    await flush();
+    const pop = screen.getByText('latencyClearNodeHistoryConfirm').closest('.ant-popover') as HTMLElement;
+    fireEvent.click(within(pop).getByRole('button', { name: /latencyClearHistory/ }));
+    await flush();
+
+    expect(mockDelete).toHaveBeenCalledWith('/admin/nodes/n1/latency/history?group_id=7');
+    expect(latencyCalls().length).toBe(beforeGets);
   });
 });
