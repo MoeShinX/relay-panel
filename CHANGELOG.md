@@ -12,30 +12,34 @@ independent `v*` / `node-v*` tracks since this release).
 
 ### Added
 
-- **Rule categories**: forwarding rules now accept an optional category (trimmed,
-  up to 32 characters, case-sensitive; empty means uncategorized) across SQLite
-  (Migration 50) and PostgreSQL (revision 33). The rules page adds a Category
-  column, a category/uncategorized filter next to the group filter, AutoComplete
-  suggestions drawn from existing rules in the create/edit/batch-create forms,
-  batch set/clear category in the selection toolbar, and category preservation
-  on JSON export/import. Editing only a rule's category skips pushing
-  `config_changed` to nodes.
-- **Copy latency targets from another group**: the device-group latency monitor
-  drawer now offers a "Copy from group" menu to load another monitored group's
-  targets and probe interval into the draft before saving.
+- **Rule categories**: give each forwarding rule an optional category (up to 32
+  characters; "HK" and "hk" are different) to sort rules by site, purpose or
+  anything else. My Rules has a new Category column and a category filter next
+  to the group filter, including "Uncategorized"; the search box matches
+  categories too. Pick an existing category or type a new one when creating or
+  editing a rule, in Batch create (one category for the whole batch), or for
+  many selected rules at once with the new *Set category* button (leave it
+  empty to clear). Copying a rule keeps its category, and export / import carry
+  it (files exported before this version still import). Changing only a
+  category does not make nodes re-fetch their config. Panel update only; nodes
+  are unaffected.
+- **Copy latency targets from another group**: the latency monitor settings of
+  a device group have a *Copy from group* button that fills in the targets and
+  probe interval of another monitored group, so a set of 12 targets no longer
+  has to be typed again for every group. Nothing is saved until you click Save.
 
 ### Changed
 
-- **Unnamed nodes in network monitor**: nodes without an admin label now fall
-  back to their public IP before falling back to a shortened node ID, and the
-  table cell avoids repeating the IP underneath when it is already the primary
-  label.
+- **Nodes without a name in Network Monitor** show their public IP instead of a
+  shortened node ID (the ID is only used when the node has no IP either), so
+  you can tell which machine is which. Give a node a name under Device Groups
+  to show that instead.
 
 ### Fixed
 
-- **Chinese / IME input in the rules search box**: deferred URL query syncing
-  until IME composition finishes so typing with CJK input methods is no longer
-  interrupted mid-word.
+- **Chinese (and other IME) input in the My Rules search box**: typing with an
+  input method kept getting interrupted, so only pasted text worked. The box no
+  longer reacts until a word is finished.
 
 ## [1.3.9] - 2026-12-17
 

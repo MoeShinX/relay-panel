@@ -365,6 +365,7 @@ export default function Rules() {
       }
       if (!q) return true;
       if (r.name.toLowerCase().includes(q)) return true;
+      if ((r.category ?? '').toLowerCase().includes(q)) return true;
       if (String(r.listen_port).includes(q)) return true;
       return ruleTargets(r).some(
         tgt => tgt.host.toLowerCase().includes(q) || String(tgt.port).includes(q),

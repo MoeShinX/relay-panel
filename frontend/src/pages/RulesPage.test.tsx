@@ -130,6 +130,16 @@ describe('rule filters are URL state', () => {
     expect(screen.queryByText('hk-web')).toBeNull();
   });
 
+  it('finds a rule by its category text', async () => {
+    routes({
+      rules: ok([rule({ category: '日本' }), rule({ id: 2, name: 'jp-game', listen_port: 10002, device_group_in: 8 })]),
+      groups: ok([group(), group({ id: 8, name: 'jp-line' })]),
+    });
+    renderPage('/rules?q=日本');
+    await waitFor(() => expect(screen.getByText('hk-web')).toBeInTheDocument());
+    expect(screen.queryByText('jp-game')).toBeNull();
+  });
+
   it('restores the group filter from the query string', async () => {
     renderPage('/rules?group=8');
     await waitFor(() => expect(screen.getByText('jp-game')).toBeInTheDocument());

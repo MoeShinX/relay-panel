@@ -103,7 +103,7 @@ export const enUS: Dict = {
 
   // Rules page
   addRule: 'Add Rule',
-  searchRulePlaceholder: 'Search name / port / target',
+  searchRulePlaceholder: 'Search name / category / port / target',
   listenIp: 'Listen IP',
   listenPort: 'Listen Port',
   notConfigured: 'Not configured',
