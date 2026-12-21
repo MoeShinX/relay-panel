@@ -200,14 +200,24 @@ describe('GroupLatency comparison table', () => {
     expect(calls()).toEqual(['/admin/groups/5/latency?range=24h&granularity=1h']);
   });
 
-  it('lists a row per node (name or shortened id, with its address) and a column per target', async () => {
-    serve();
+  it('lists a row per node (name, public IP, or shortened id) and a column per target', async () => {
+    serve(() => ok(response({
+      nodes: [
+        node('n1', { label: 'HK-1', public_ip: '192.0.2.10', unsupported_targets: [] }),
+        node('n2', { public_ip: '192.0.2.11', unsupported_targets: [2] }),
+        node('0123456789abcdef', { public_ip: null }),
+        node('old', { node_version: '1.2.11', supported: false }),
+      ],
+    })));
     renderPage();
     await flush();
     expect(screen.getByTestId('latency-node-n1')).toHaveTextContent('HK-1');
     expect(screen.getByText('192.0.2.10')).toBeInTheDocument();
-    // a node without a name shows its id, shortened when long
-    expect(screen.getByTestId('latency-node-n2')).toHaveTextContent('n2');
+    // a node without a name falls back to its public IP (without repeating it underneath),
+    // and only falls back to a shortened node id when it has no IP either
+    const n2Btn = screen.getByTestId('latency-node-n2');
+    expect(n2Btn).toHaveTextContent('192.0.2.11');
+    expect(within(n2Btn.parentElement!).getAllByText('192.0.2.11')).toHaveLength(1);
     expect(screen.getByTestId('latency-node-0123456789abcdef')).toHaveTextContent('01234567…def');
     expect(screen.getByTestId('latency-col-1')).toHaveTextContent('Beijing Telecom');
     expect(screen.getByTestId('latency-col-2')).toHaveTextContent('Shanghai Unicom');
@@ -696,8 +706,8 @@ describe('GroupLatency status strips', () => {
     await flush();
     const strips = screen.getByTestId('latency-strips');
     expect(within(strips).getByTestId('strip-row-n1')).toHaveTextContent('HK-1');
-    expect(within(strips).getByTestId('strip-row-n2')).toHaveTextContent('n2');
-    expect(within(strips).getByTestId('strip-row-0123456789abcdef')).toHaveTextContent('01234567…def');
+    expect(within(strips).getByTestId('strip-row-n2')).toHaveTextContent('192.0.2.11');
+    expect(within(strips).getByTestId('strip-row-0123456789abcdef')).toHaveTextContent('192.0.2.12');
     for (const id of ['n1', 'n2', '0123456789abcdef']) {
       expect(screen.getByTestId(`strip-lat-${id}`).children).toHaveLength(30);
       expect(screen.getByTestId(`strip-loss-${id}`).children).toHaveLength(30);

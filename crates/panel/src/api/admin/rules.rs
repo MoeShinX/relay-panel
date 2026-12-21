@@ -172,22 +172,26 @@ pub async fn update_rule(
         .map(|r| r.device_group_in);
     match crate::service::rules::update_rule(state.db.as_ref(), id, &scope, &req).await {
         Ok(()) => {
-            if let Some(old_gid) = old_group_id {
-                state
-                    .node_connections
-                    .send_group(old_gid, r#"{"type":"config_changed"}"#)
-                    .await;
-                if let Some(new_gid) = req.device_group_in.filter(|&g| g != old_gid) {
+            // Categories are UI/organization metadata only and never affect
+            // forwarding, so a category-only edit skips nudging nodes.
+            if !req.is_category_only() {
+                if let Some(old_gid) = old_group_id {
                     state
                         .node_connections
-                        .send_group(new_gid, r#"{"type":"config_changed"}"#)
+                        .send_group(old_gid, r#"{"type":"config_changed"}"#)
+                        .await;
+                    if let Some(new_gid) = req.device_group_in.filter(|&g| g != old_gid) {
+                        state
+                            .node_connections
+                            .send_group(new_gid, r#"{"type":"config_changed"}"#)
+                            .await;
+                    }
+                } else {
+                    state
+                        .node_connections
+                        .broadcast_all(r#"{"type":"config_changed"}"#)
                         .await;
                 }
-            } else {
-                state
-                    .node_connections
-                    .broadcast_all(r#"{"type":"config_changed"}"#)
-                    .await;
             }
             Json(ApiResponse::success(()))
         }

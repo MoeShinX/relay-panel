@@ -1,7 +1,7 @@
 import { describe, expect, it, vi, beforeEach } from 'vitest';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { MemoryRouter, useLocation } from 'react-router-dom';
+import { MemoryRouter, useLocation, useNavigate } from 'react-router-dom';
 
 const { mockGet, mockPost, mockPut } = vi.hoisted(() => ({ mockGet: vi.fn(), mockPost: vi.fn(), mockPut: vi.fn() }));
 vi.mock('../api/client', () => ({
@@ -693,5 +693,128 @@ describe('batch create rules', () => {
     await user.click(screen.getByRole('button', { name: 'create' }));
 
     expect(await screen.findByText(/HK-1: batchCreateRulesNetworkError/)).toBeInTheDocument();
+  });
+});
+
+describe('rule search IME composition', () => {
+  it('defers URL sync during IME composition and applies filter on compositionend', async () => {
+    routes({
+      rules: ok([
+        rule({ id: 1, name: '香港线路', listen_port: 10001 }),
+        rule({ id: 2, name: '日本线路', listen_port: 10002 }),
+      ]),
+      groups: ok([group()]),
+    });
+    renderPage();
+    await waitFor(() => expect(screen.getByText('香港线路')).toBeInTheDocument());
+
+    const input = screen.getByLabelText('searchRulePlaceholder') as HTMLInputElement;
+    fireEvent.compositionStart(input);
+    fireEvent.change(input, { target: { value: 'xianggang' } });
+    // Local input reflects the composition text without mutating URL mid-word.
+    expect(input.value).toBe('xianggang');
+    expect(screen.getByTestId('qs').textContent).toBe('');
+    expect(screen.getByText('日本线路')).toBeInTheDocument();
+
+    fireEvent.change(input, { target: { value: '香港' } });
+    fireEvent.compositionEnd(input);
+    await waitFor(() => {
+      expect(new URLSearchParams(screen.getByTestId('qs').textContent || '').get('q')).toBe('香港');
+    });
+    expect(screen.getByText('香港线路')).toBeInTheDocument();
+    expect(screen.queryByText('日本线路')).toBeNull();
+  });
+
+  it('does not overwrite focused search input on lagging URL updates, but syncs when unfocused', async () => {
+    function NavHelper() {
+      const navigate = useNavigate();
+      return (
+        <>
+          <button type="button" data-testid="nav-stale" onClick={() => navigate('/rules?q=h')}>stale</button>
+          <button type="button" data-testid="nav-jp" onClick={() => navigate('/rules?q=jp')}>jp</button>
+          <button type="button" data-testid="nav-clear" onClick={() => navigate('/rules')}>clear</button>
+        </>
+      );
+    }
+
+    render(
+      <MemoryRouter initialEntries={['/rules']}>
+        <Rules />
+        <UrlProbe />
+        <NavHelper />
+      </MemoryRouter>,
+    );
+    await waitFor(() => expect(screen.getByText('hk-web')).toBeInTheDocument());
+
+    const input = screen.getByLabelText('searchRulePlaceholder') as HTMLInputElement;
+    fireEvent.focus(input);
+    fireEvent.change(input, { target: { value: 'hk-web' } });
+    expect(input.value).toBe('hk-web');
+
+    // Simulate a lagging URL commit arriving while the user is still focused in the box.
+    fireEvent.click(screen.getByTestId('nav-stale'));
+    await waitFor(() => expect(screen.getByTestId('qs').textContent).toBe('?q=h'));
+    expect(input.value).toBe('hk-web');
+
+    // Once blurred, external navigation (back/forward/clear) syncs back into the box.
+    fireEvent.blur(input);
+    fireEvent.click(screen.getByTestId('nav-jp'));
+    await waitFor(() => expect(input.value).toBe('jp'));
+    fireEvent.click(screen.getByTestId('nav-clear'));
+    await waitFor(() => expect(input.value).toBe(''));
+  });
+});
+
+describe('rule categories', () => {
+  it('filters by exact case-sensitive category and by uncategorized from URL', async () => {
+    routes({
+      rules: ok([
+        rule({ id: 1, name: 'r-upper', category: 'HK', listen_port: 10001 }),
+        rule({ id: 2, name: 'r-lower', category: 'hk', listen_port: 10002 }),
+        rule({ id: 3, name: 'r-none', category: '', listen_port: 10003 }),
+      ]),
+      groups: ok([group()]),
+    });
+
+    const first = renderPage('/rules?category=HK');
+    await waitFor(() => expect(screen.getByText('r-upper')).toBeInTheDocument());
+    expect(screen.queryByText('r-lower')).toBeNull();
+    expect(screen.queryByText('r-none')).toBeNull();
+    first.unmount();
+
+    renderPage('/rules?uncategorized=1');
+    await waitFor(() => expect(screen.getByText('r-none')).toBeInTheDocument());
+    expect(screen.queryByText('r-upper')).toBeNull();
+    expect(screen.queryByText('r-lower')).toBeNull();
+  });
+
+  it('batch sets and clears category via category-only PUT requests', async () => {
+    mockPut.mockReset();
+    mockPut.mockResolvedValue(ok(null));
+    routes({
+      rules: ok([
+        rule({ id: 1, name: 'r-1', category: 'HK', listen_port: 10001 }),
+        rule({ id: 2, name: 'r-2', category: '', listen_port: 10002 }),
+      ]),
+      groups: ok([group()]),
+    });
+
+    const user = userEvent.setup();
+    renderPage();
+    await waitFor(() => expect(screen.getByText('r-1')).toBeInTheDocument());
+
+    // Select both rows via header select-all checkbox.
+    const checkboxes = screen.getAllByRole('checkbox');
+    await user.click(checkboxes[0]);
+    await user.click(screen.getByRole('button', { name: /batchSetCategory/ }));
+
+    const dialog = await screen.findByRole('dialog');
+    const input = dialog.querySelector('input') as HTMLInputElement;
+    await user.type(input, '  Prod  ');
+    await user.click(screen.getByRole('button', { name: 'save' }));
+
+    await waitFor(() => expect(mockPut).toHaveBeenCalledTimes(2));
+    expect(mockPut).toHaveBeenCalledWith('/rules/1', { category: 'Prod' });
+    expect(mockPut).toHaveBeenCalledWith('/rules/2', { category: 'Prod' });
   });
 });

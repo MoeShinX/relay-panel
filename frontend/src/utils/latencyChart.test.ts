@@ -267,15 +267,17 @@ describe('formatting', () => {
 
 describe('the group chart', () => {
   const nodes = [
-    { node_id: 'n1', label: 'HK-1' },
-    { node_id: '0123456789abcdef', label: null },
-    { node_id: 'short', label: null },
+    { node_id: 'n1', label: 'HK-1', public_ip: '192.0.2.10' },
+    { node_id: '0123456789abcdef', label: null, public_ip: null },
+    { node_id: 'short', label: null, public_ip: null },
+    { node_id: '0123456789abcde0', label: null, public_ip: '203.0.113.8' },
   ];
 
-  it('names a node by its label, else by its id (shortened when long)', () => {
+  it('names a node by its label, else public IP, else id (shortened when long)', () => {
     expect(nodeDisplayName(nodes[0])).toBe('HK-1');
     expect(nodeDisplayName(nodes[1])).toBe('01234567…def');
     expect(nodeDisplayName(nodes[2])).toBe('short');
+    expect(nodeDisplayName(nodes[3])).toBe('203.0.113.8');
   });
 
   it('draws a line per node, keyed by node id and named for it, gaps kept as null', () => {

@@ -1,11 +1,11 @@
-import { Table, Button, Modal, Form, Input, InputNumber, Select, Space, message, Popconfirm, Tag, Alert, Typography, Dropdown, Switch, Tabs, Spin, Tooltip } from 'antd';
+import { AutoComplete, Table, Button, Modal, Form, Input, InputNumber, Select, Space, message, Popconfirm, Tag, Alert, Typography, Dropdown, Switch, Tabs, Spin, Tooltip } from 'antd';
 import type { MenuProps } from 'antd';
-import { PlusOutlined, ReloadOutlined, EditOutlined, ApiOutlined, CopyOutlined, DownloadOutlined, UploadOutlined, PauseCircleOutlined, PlayCircleOutlined, DeleteOutlined, ArrowUpOutlined, ArrowDownOutlined, MedicineBoxOutlined, QuestionCircleOutlined, ThunderboltOutlined, SearchOutlined, CheckCircleFilled, CloseCircleFilled } from '@ant-design/icons';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { PlusOutlined, ReloadOutlined, EditOutlined, ApiOutlined, CopyOutlined, DownloadOutlined, UploadOutlined, PauseCircleOutlined, PlayCircleOutlined, DeleteOutlined, ArrowUpOutlined, ArrowDownOutlined, MedicineBoxOutlined, QuestionCircleOutlined, ThunderboltOutlined, SearchOutlined, CheckCircleFilled, CloseCircleFilled, TagOutlined } from '@ant-design/icons';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import api from '../api/client';
 import type { ApiEnvelope, ForwardRule, DeviceGroup, User, UserSelf, RuleTargetInput, DiagnoseResponse, NodeDiagnoseStatus, DiagnoseTargetResult, SharedGroupSummary, RestartResponse } from '../api/types';
-import { MIN_AUTO_RESTART_MINUTES } from '../api/types';
+import { MAX_RULE_CATEGORY_LEN, MIN_AUTO_RESTART_MINUTES } from '../api/types';
 import { useI18n } from '../i18n/context';
 import { useTableScroll } from '../hooks/useIsMobile';
 import { formatBytes } from '../utils/format';
@@ -71,7 +71,16 @@ const RULE_PAGE_SIZE_KEY = 'relaypanel_rules_page_size';
 type RuleTab = 'basic' | 'forward';
 
 /** The fields on the 基础 tab; everything else in the rule form is on 转发. */
-const BASIC_TAB_FIELDS = new Set(['name', 'owner_uid', 'listen_port', 'protocol', 'public_transport', 'forward_mode', 'device_group_in']);
+const BASIC_TAB_FIELDS = new Set(['name', 'category', 'owner_uid', 'listen_port', 'protocol', 'public_transport', 'forward_mode', 'device_group_in']);
+
+/** Sentinel value for the "Uncategorized" option in the category filter Select.
+ *  Uses a NUL prefix so it can never collide with a user-entered category name. */
+const UNCATEGORIZED_FILTER = '\u0000uncategorized';
+
+/** Count Unicode characters (matching Rust's `str::chars().count()`). */
+function categoryCharLen(raw: string): number {
+  return Array.from(raw.trim()).length;
+}
 
 /** Where a failed save should look: the tab of the first field that failed. A
  *  field on the tab that is not showing used to fail silently — the button did
@@ -137,6 +146,7 @@ export default function Rules() {
   const [batchCreateOpen, setBatchCreateOpen] = useState(false);
   const [batchGroupId, setBatchGroupId] = useState<number | undefined>(undefined);
   const [batchProtocol, setBatchProtocol] = useState<'tcp_udp' | 'tcp' | 'udp'>('tcp_udp');
+  const [batchCategory, setBatchCategory] = useState('');
   const [batchText, setBatchText] = useState('');
   const [batchCreating, setBatchCreating] = useState(false);
   const [batchProgress, setBatchProgress] = useState<{ done: number; total: number } | null>(null);
@@ -160,9 +170,25 @@ export default function Rules() {
   // v0.4.9: selectedGroup === null means "all". Explicit null, not
   // !selectedGroup, so a future group id of 0 would not read as falsy.
   const selectedGroup: number | null = parseInt(searchParams.get('group') || '') || null;
+  const selectedCategory: string | null = searchParams.get('uncategorized') === '1'
+    ? UNCATEGORIZED_FILTER
+    : (searchParams.get('category') || null);
   // Client-side filter over the already-loaded rules — /rules returns the whole
   // (owner-scoped) set, so searching needs no round-trip.
   const ruleSearch = searchParams.get('q') || '';
+  // Keep a local input value and defer URL writes during IME composition so
+  // Chinese / Japanese / Korean input methods are never interrupted mid-word
+  // by useSearchParams re-rendering the controlled Input. Only sync URL → input
+  // while the box is unfocused so a lagging URL commit on a large rule list
+  // never overwrites characters typed right after it.
+  const [searchInput, setSearchInput] = useState(ruleSearch);
+  const composingRef = useRef(false);
+  const searchFocusedRef = useRef(false);
+  useEffect(() => {
+    if (!searchFocusedRef.current && !composingRef.current) {
+      setSearchInput(ruleSearch);
+    }
+  }, [ruleSearch]);
 
   /**
    * Write one filter into the query string, preserving the others.
@@ -181,12 +207,27 @@ export default function Rules() {
     }, { replace: true });
   }, [setSearchParams]);
 
+  const setCategoryFilter = useCallback((value: string | null) => {
+    setSearchParams(prev => {
+      const next = new URLSearchParams(prev);
+      next.delete('category');
+      next.delete('uncategorized');
+      if (value === UNCATEGORIZED_FILTER) next.set('uncategorized', '1');
+      else if (value) next.set('category', value);
+      return next;
+    }, { replace: true });
+  }, [setSearchParams]);
+
   const [selectedRowKeys, setSelectedRowKeys] = useState<number[]>([]);
   // Batch "move to another inbound group": dialog state, then the outcome.
   const [moveOpen, setMoveOpen] = useState(false);
   const [moveTarget, setMoveTarget] = useState<number | undefined>(undefined);
   const [moving, setMoving] = useState(false);
   const [moveResult, setMoveResult] = useState<MoveResult | null>(null);
+  // Batch "set category": dialog state.
+  const [batchCatOpen, setBatchCatOpen] = useState(false);
+  const [batchCatValue, setBatchCatValue] = useState('');
+  const [batchCatSaving, setBatchCatSaving] = useState(false);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -286,9 +327,25 @@ export default function Rules() {
     }
     return m;
   }, [groups, sharedGroups]);
-  // The rules actually shown: the group filter and the search box compose, so
-  // "this group, port 443" works. Computed once so the table + count stay in
-  // sync.
+  // Existing categories collected directly from the loaded rules (case-sensitive,
+  // no extra endpoint needed). Drives both the filter Select and AutoComplete.
+  const existingCategories = useMemo(() => {
+    const seen = new Set<string>();
+    for (const r of rules) {
+      const c = r.category?.trim();
+      if (c) seen.add(c);
+    }
+    return Array.from(seen).sort((a, b) => a.localeCompare(b));
+  }, [rules]);
+
+  const categoryAutoOptions = useMemo(
+    () => existingCategories.map(c => ({ value: c, label: c })),
+    [existingCategories],
+  );
+
+  // The rules actually shown: the group filter, category filter and search box
+  // compose, so "this group, HK, port 443" works. Computed once so the table +
+  // count stay in sync.
   //
   // Search matches name, listen port and target address. Targets are read via
   // ruleTargets() rather than target_addr alone: a multi-target rule keeps the
@@ -298,6 +355,14 @@ export default function Rules() {
     const q = ruleSearch.trim().toLowerCase();
     return rules.filter(r => {
       if (selectedGroup !== null && r.device_group_in !== selectedGroup) return false;
+      if (selectedCategory !== null) {
+        const cat = r.category?.trim() ?? '';
+        if (selectedCategory === UNCATEGORIZED_FILTER) {
+          if (cat !== '') return false;
+        } else if (cat !== selectedCategory) {
+          return false;
+        }
+      }
       if (!q) return true;
       if (r.name.toLowerCase().includes(q)) return true;
       if (String(r.listen_port).includes(q)) return true;
@@ -305,10 +370,10 @@ export default function Rules() {
         tgt => tgt.host.toLowerCase().includes(q) || String(tgt.port).includes(q),
       );
     });
-  }, [rules, selectedGroup, ruleSearch]);
+  }, [rules, selectedGroup, selectedCategory, ruleSearch]);
 
   const handleCreate = async (values: {
-    name: string; listen_port: number | null; protocol: string;
+    name: string; category?: string; listen_port: number | null; protocol: string;
     public_transport?: string;
     ws_path?: string;
     device_group_in: number; device_group_out: number | null;
@@ -333,6 +398,7 @@ export default function Rules() {
     }
     const payload = payloadWithTargets({
       ...values,
+      category: (values.category ?? '').trim(),
       listen_port: values.listen_port || null,
       public_transport: 'raw',
       tunnel_profile_id: null,
@@ -354,7 +420,7 @@ export default function Rules() {
   const handleEdit = (r: ForwardRule) => {
     setEditing(r);
     editForm.setFieldsValue({
-      name: r.name, listen_port: r.listen_port, protocol: r.protocol,
+      name: r.name, category: r.category ?? '', listen_port: r.listen_port, protocol: r.protocol,
       device_group_in: r.device_group_in,
       target_addr: r.target_addr, target_port: r.target_port,
       targets: ruleTargets(r),
@@ -389,6 +455,7 @@ export default function Rules() {
     queueMicrotask(() => {
       createForm.setFieldsValue({
         name: `${r.name}-copy`,
+        category: r.category ?? '',
         listen_port: null,
         protocol: r.protocol,
         device_group_in: r.device_group_in,
@@ -489,6 +556,7 @@ const IMPORT_DEFAULTS = {
           ...IMPORT_DEFAULTS,
           // The file's protocol when it has one; older exports have none.
           ...(entry.protocol ? { protocol: entry.protocol } : {}),
+          ...(entry.category ? { category: entry.category } : {}),
           device_group_in: importGroupId,
           target_addr: first.host,
           target_port: first.port,
@@ -517,6 +585,9 @@ const IMPORT_DEFAULTS = {
         : undefined;
     setBatchGroupId(defaultGid);
     setBatchProtocol('tcp_udp');
+    setBatchCategory(
+      selectedCategory && selectedCategory !== UNCATEGORIZED_FILTER ? selectedCategory : '',
+    );
     setBatchText('');
     setBatchResults(null);
     setBatchCreateOpen(true);
@@ -525,6 +596,7 @@ const IMPORT_DEFAULTS = {
   const closeBatchCreate = () => {
     if (batchCreating) return;
     setBatchCreateOpen(false);
+    setBatchCategory('');
     setBatchText('');
     setBatchResults(null);
   };
@@ -532,6 +604,11 @@ const IMPORT_DEFAULTS = {
   const handleBatchCreate = async () => {
     if (!batchGroupId) {
       message.error(t('selectInboundGroup'));
+      return;
+    }
+    const trimmedBatchCategory = batchCategory.trim();
+    if (categoryCharLen(trimmedBatchCategory) > MAX_RULE_CATEGORY_LEN) {
+      message.error(t('categoryTooLong').replace('{max}', String(MAX_RULE_CATEGORY_LEN)));
       return;
     }
     const { entries, invalid } = parseBatchCreateRules(batchText);
@@ -556,6 +633,7 @@ const IMPORT_DEFAULTS = {
         try {
           const res = await api.post<unknown, ApiEnvelope<null>>('/rules', {
             name: entry.name,
+            ...(trimmedBatchCategory ? { category: trimmedBatchCategory } : {}),
             listen_port: entry.listen_port,
             ...IMPORT_DEFAULTS,
             protocol: batchProtocol,
@@ -582,7 +660,7 @@ const IMPORT_DEFAULTS = {
     }
   };
   const handleUpdate = async (values: {
-    name?: string; listen_port?: number; protocol?: string;
+    name?: string; category?: string; listen_port?: number; protocol?: string;
     device_group_in?: number;
     target_addr?: string; target_port?: number; targets?: RuleTargetInput[];
     load_balance_strategy?: string;
@@ -597,6 +675,10 @@ const IMPORT_DEFAULTS = {
     if (!editing) return;
     const payload: Record<string, unknown> = {};
     if (values.name !== undefined && values.name !== editing.name) payload.name = values.name;
+    const nextCategory = (values.category ?? '').trim();
+    if (nextCategory !== (editing.category ?? '').trim()) {
+      payload.category = nextCategory;
+    }
     if (values.listen_port !== undefined && values.listen_port !== editing.listen_port) payload.listen_port = values.listen_port;
     if (values.protocol !== undefined && values.protocol !== editing.protocol) payload.protocol = values.protocol;
     if (values.device_group_in !== undefined && values.device_group_in !== editing.device_group_in) payload.device_group_in = values.device_group_in;
@@ -724,6 +806,39 @@ const IMPORT_DEFAULTS = {
       load();
     } finally {
       setMoving(false);
+    }
+  };
+
+  /** Batch set/clear category on the selected rules. Sends only `{ category }`
+   *  so the backend skips notifying nodes. */
+  const handleBatchSetCategory = async () => {
+    const ids = selectedRowKeys as number[];
+    if (ids.length === 0) return;
+    const category = batchCatValue.trim();
+    if (categoryCharLen(category) > MAX_RULE_CATEGORY_LEN) {
+      message.error(t('categoryTooLong').replace('{max}', String(MAX_RULE_CATEGORY_LEN)));
+      return;
+    }
+    setBatchCatSaving(true);
+    try {
+      const results = await Promise.all(ids.map(async id => {
+        try {
+          const res = await api.put<unknown, ApiEnvelope<null>>(`/rules/${id}`, { category });
+          return res.code === 0;
+        } catch { return false; }
+      }));
+      const ok = results.filter(Boolean).length;
+      const fail = results.length - ok;
+      if (fail === 0) {
+        message.success(t('batchSetCategorySuccess').replace('{count}', String(ok)));
+      } else {
+        message.warning(t('batchPartial').replace('{ok}', String(ok)).replace('{fail}', String(fail)));
+      }
+      setBatchCatOpen(false);
+      setSelectedRowKeys([]);
+      load();
+    } finally {
+      setBatchCatSaving(false);
     }
   };
 
@@ -872,6 +987,13 @@ const IMPORT_DEFAULTS = {
     // below stay on one line, so a narrow window scrolls the table sideways
     // instead of breaking a name or an IP across lines.
     { title: t('name'), dataIndex: 'name', key: 'name', render: (v: string) => <Text strong className="rp-cell-name">{v}</Text> },
+    {
+      title: t('category'), dataIndex: 'category', key: 'category', width: 120,
+      render: (v: string | undefined) => {
+        const cat = v?.trim();
+        return cat ? <Tag>{cat}</Tag> : <Text type="secondary">-</Text>;
+      },
+    },
     {
       title: t('listenIp'), key: 'listen_ip', width: 160,
       render: (_: unknown, r: ForwardRule) => {
@@ -1251,8 +1373,25 @@ const IMPORT_DEFAULTS = {
     </Form.List>
   );
 
-  // v1.2.12: offered once a group filter or a search narrows the list.
-  const filterActive = selectedGroup !== null || ruleSearch.trim() !== '';
+  // v1.2.12: offered once a group filter, category filter or search narrows the list.
+  const filterActive = selectedGroup !== null || selectedCategory !== null || ruleSearch.trim() !== '';
+  const categoryFilterOptions = [
+    ...existingCategories.map(c => ({ value: c, label: c })),
+    { value: UNCATEGORIZED_FILTER, label: t('uncategorized') },
+  ];
+  const categoryFormRules = [{
+    validator: (_: unknown, value: unknown) => {
+      if (value == null || value === '') return Promise.resolve();
+      if (typeof value === 'string' && categoryCharLen(value) <= MAX_RULE_CATEGORY_LEN) {
+        return Promise.resolve();
+      }
+      return Promise.reject(
+        new Error(t('categoryTooLong').replace('{max}', String(MAX_RULE_CATEGORY_LEN))),
+      );
+    },
+  }];
+  const filterCategoryOption = (inputValue: string, option?: { value?: string }) =>
+    (option?.value ?? '').toLowerCase().includes(inputValue.trim().toLowerCase());
   const exportMenuItems: MenuProps['items'] = [
     ...(filterActive
       ? [{
@@ -1277,8 +1416,34 @@ const IMPORT_DEFAULTS = {
             prefix={<SearchOutlined />}
             placeholder={t('searchRulePlaceholder')}
             aria-label={t('searchRulePlaceholder')}
-            value={ruleSearch}
-            onChange={(e) => { setFilter('q', e.target.value); setSelectedRowKeys([]); }}
+            value={searchInput}
+            onFocus={() => { searchFocusedRef.current = true; }}
+            onBlur={(e) => {
+              searchFocusedRef.current = false;
+              if (composingRef.current) {
+                composingRef.current = false;
+                const v = e.currentTarget.value;
+                setSearchInput(v);
+                setFilter('q', v);
+                setSelectedRowKeys([]);
+              }
+            }}
+            onCompositionStart={() => { composingRef.current = true; }}
+            onCompositionEnd={(e) => {
+              composingRef.current = false;
+              const v = e.currentTarget.value;
+              setSearchInput(v);
+              setFilter('q', v);
+              setSelectedRowKeys([]);
+            }}
+            onChange={(e) => {
+              const v = e.target.value;
+              setSearchInput(v);
+              if (!composingRef.current) {
+                setFilter('q', v);
+                setSelectedRowKeys([]);
+              }
+            }}
             style={{ width: 220 }}
           />
           {/* v0.4.9: filter by inbound group. Only groups that actually have
@@ -1295,6 +1460,15 @@ const IMPORT_DEFAULTS = {
                 const g = groupMap.get(gid);
                 return { value: gid, label: g ? g.name : `${t('unknownGroup')} (#${gid})` };
               })}
+          />
+          <Select
+            style={{ minWidth: 150 }}
+            allowClear
+            placeholder={t('filterByCategory')}
+            aria-label={t('filterByCategory')}
+            value={selectedCategory ?? undefined}
+            onChange={(v: string | undefined) => { setCategoryFilter(v ?? null); setSelectedRowKeys([]); }}
+            options={categoryFilterOptions}
           />
           <Button icon={<ReloadOutlined />} onClick={load}>{t('refresh')}</Button>
           <Dropdown menu={{ items: exportMenuItems }}>
@@ -1343,6 +1517,9 @@ const IMPORT_DEFAULTS = {
             </Button>
             <Button size="small" onClick={() => { setMoveTarget(undefined); setMoveOpen(true); }}>
               {t('batchMove')} ({selectedRowKeys.length})
+            </Button>
+            <Button size="small" icon={<TagOutlined />} onClick={() => { setBatchCatValue(''); setBatchCatOpen(true); }}>
+              {t('batchSetCategory')} ({selectedRowKeys.length})
             </Button>
             <Button size="small" icon={<DownloadOutlined />} onClick={handleExportSelected}>
               {t('batchExport')} ({selectedRowKeys.length})
@@ -1401,6 +1578,14 @@ const IMPORT_DEFAULTS = {
               label: t('tabBasic'),
               children: (<>
                 <Form.Item name="name" label={t('name')} rules={[{ required: true }]}><Input placeholder="my-rule" /></Form.Item>
+                <Form.Item name="category" label={t('category')} rules={categoryFormRules}>
+                  <AutoComplete
+                    allowClear
+                    options={categoryAutoOptions}
+                    filterOption={filterCategoryOption}
+                    placeholder={t('categoryPlaceholder')}
+                  />
+                </Form.Item>
                 {/* v0.4.20: owner is determined by the entry point — admins use
                     /rules?owner_uid=X from the user management page; regular
                     users always own their own rules. */}
@@ -1444,6 +1629,14 @@ const IMPORT_DEFAULTS = {
               label: t('tabBasic'),
               children: (<>
                 <Form.Item name="name" label={t('name')}><Input /></Form.Item>
+                <Form.Item name="category" label={t('category')} rules={categoryFormRules}>
+                  <AutoComplete
+                    allowClear
+                    options={categoryAutoOptions}
+                    filterOption={filterCategoryOption}
+                    placeholder={t('categoryPlaceholder')}
+                  />
+                </Form.Item>
                 {renderHostHint(editGroupId)}
                 <Form.Item name="listen_port" label={t('listenPort')}><InputNumber min={1} max={65535} style={{ width: '100%' }} /></Form.Item>
                 <Form.Item name="protocol" label={t('protocol')}
@@ -1517,6 +1710,18 @@ const IMPORT_DEFAULTS = {
               </Form.Item>
             </div>
             {renderHostHint(batchGroupId)}
+            <Form.Item label={t('category')} style={{ marginBottom: 12 }}>
+              <AutoComplete
+                allowClear
+                aria-label={t('category')}
+                value={batchCategory}
+                onChange={(v) => setBatchCategory(v ?? '')}
+                options={categoryAutoOptions}
+                filterOption={filterCategoryOption}
+                placeholder={t('categoryPlaceholder')}
+                style={{ width: '100%' }}
+              />
+            </Form.Item>
             <Form.Item label={t('batchCreateRulesLabel')} style={{ marginBottom: 6 }}>
               <TextArea
                 rows={8}
@@ -1614,6 +1819,30 @@ const IMPORT_DEFAULTS = {
             {importResults.map((r, i) => <div key={i} style={{ fontFamily: 'var(--rp-font-mono)', fontSize: 13, lineHeight: 1.8 }}>{r}</div>)}
           </div>
         )}
+      </Modal>
+
+      <Modal
+        open={batchCatOpen}
+        title={t('batchSetCategoryTitle').replace('{count}', String(selectedRowKeys.length))}
+        onCancel={() => { if (!batchCatSaving) setBatchCatOpen(false); }}
+        onOk={handleBatchSetCategory}
+        okText={t('save')}
+        cancelText={t('cancel')}
+        confirmLoading={batchCatSaving}
+      >
+        <Form.Item label={t('category')}>
+          <AutoComplete
+            allowClear
+            aria-label={t('category')}
+            value={batchCatValue}
+            onChange={(v) => setBatchCatValue(v ?? '')}
+            options={categoryAutoOptions}
+            filterOption={filterCategoryOption}
+            placeholder={t('categoryPlaceholder')}
+            style={{ width: '100%' }}
+          />
+        </Form.Item>
+        <Alert type="info" showIcon title={t('batchSetCategoryHint')} />
       </Modal>
 
       <Modal

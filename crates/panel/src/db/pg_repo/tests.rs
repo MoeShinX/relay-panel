@@ -861,6 +861,7 @@ async fn pg_rule_create_full_cross_group_no_crosstalk() {
             None,
             false,
             &crate::db::repo::RuleProxyProtocol::default(),
+            "",
         )
         .await
         .unwrap()
@@ -906,6 +907,7 @@ async fn pg_rule_create_full_cross_group_no_crosstalk() {
             None,
             false,
             &crate::db::repo::RuleProxyProtocol::default(),
+            "",
         )
         .await
         .unwrap()
@@ -985,6 +987,7 @@ async fn pg_rule_create_full_rollback_on_target_failure() {
             None,
             false,
             &crate::db::repo::RuleProxyProtocol::default(),
+            "",
         )
         .await;
     assert!(err.is_err(), "the bad target must fail the whole call");
@@ -1040,6 +1043,7 @@ async fn pg_rule_create_full_quota_exhausted_returns_none() {
             None,
             false,
             &crate::db::repo::RuleProxyProtocol::default(),
+            "",
         )
         .await
         .unwrap()
@@ -1073,6 +1077,7 @@ async fn pg_rule_create_full_quota_exhausted_returns_none() {
             None,
             false,
             &crate::db::repo::RuleProxyProtocol::default(),
+            "",
         )
         .await
         .unwrap(),
@@ -5898,6 +5903,7 @@ async fn pg_create_for_user_2(
         None,
         check_owner_authorization,
         &crate::db::repo::RuleProxyProtocol::default(),
+        "",
     )
     .await
 }
@@ -8325,5 +8331,109 @@ async fn pg_buy_plan_concurrent_free_claims_only_one_succeeds() {
         .iter()
         .any(|r| matches!(r, Err(BuyPlanError::FreePlanAlreadyClaimed))));
     assert_eq!(pg_user_snapshot(&db, alice).await.2, 1);
+    cleanup(&db).await;
+}
+
+#[tokio::test]
+async fn pg_rule_category_create_and_update() {
+    let Some(db) = repo("rule_category").await else {
+        return;
+    };
+    sqlx::query("INSERT INTO device_groups (id, name, group_type, token, uid) VALUES (1, 'gin', 'in', 'tok-1', 1)")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+    let id = db
+        .create_rule_full(
+            "cat-rule",
+            1,
+            25000,
+            "tcp",
+            "raw",
+            "raw",
+            "direct",
+            "raw",
+            None,
+            1,
+            None,
+            "direct",
+            "1.1.1.1",
+            80,
+            &[relay_shared::protocol::RuleTargetRequest {
+                host: "1.1.1.1".into(),
+                port: 80,
+                enabled: true,
+            }],
+            "first",
+            0,
+            0,
+            None,
+            false,
+            &crate::db::repo::RuleProxyProtocol::default(),
+            "HK",
+        )
+        .await
+        .unwrap()
+        .expect("rule created");
+
+    let r = db
+        .find_rule_by_id(id, &ResourceScope::All)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(r.category, "HK");
+
+    db.update_rule_full(
+        id,
+        &ResourceScope::All,
+        &crate::db::repo::RuleUpdate {
+            category: Some("hk"),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let r = db
+        .find_rule_by_id(id, &ResourceScope::All)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(r.category, "hk");
+
+    db.update_rule_full(
+        id,
+        &ResourceScope::All,
+        &crate::db::repo::RuleUpdate {
+            name: Some("cat-rule-2"),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let r = db
+        .find_rule_by_id(id, &ResourceScope::All)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(r.name, "cat-rule-2");
+    assert_eq!(r.category, "hk");
+
+    db.update_rule_full(
+        id,
+        &ResourceScope::All,
+        &crate::db::repo::RuleUpdate {
+            category: Some(""),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let r = db
+        .find_rule_by_id(id, &ResourceScope::All)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(r.category, "");
     cleanup(&db).await;
 }

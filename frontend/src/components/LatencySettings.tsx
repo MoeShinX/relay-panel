@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Alert, Button, Empty, Input, InputNumber, Popconfirm, Select, Space, Spin, Tooltip, Typography, message } from 'antd';
-import { ClearOutlined, DeleteOutlined, HolderOutlined, PlusOutlined } from '@ant-design/icons';
+import { Alert, Button, Dropdown, Empty, Input, InputNumber, Popconfirm, Select, Space, Spin, Tooltip, Typography, message } from 'antd';
+import { ClearOutlined, CopyOutlined, DeleteOutlined, HolderOutlined, PlusOutlined } from '@ant-design/icons';
 import {
   DndContext,
   KeyboardSensor,
@@ -179,9 +179,18 @@ function SortableTargetRow({ row, index, showErrors, onChange, onRemove }: RowPr
   );
 }
 
+export interface LatencyCopySource {
+  id: number;
+  name: string;
+  targets: number;
+}
+
 interface SettingsProps {
   /** The device group whose targets and interval these are. */
   groupId: number;
+  /** Other device groups that already have latency targets configured, so
+   *  their target list & interval can be copied into this draft in one click. */
+  copySources?: LatencyCopySource[];
   /** Called with the group's target count after every successful save. */
   onSaved?: (targets: number) => void;
   /** Called after the group's latency history was cleared (a page that shows
@@ -196,13 +205,14 @@ interface SettingsProps {
  * group's whole configuration; targets that keep their row keep their history,
  * a removed one takes its history with it (the hint says so).
  */
-export default function LatencySettings({ groupId, onSaved, onCleared }: SettingsProps) {
+export default function LatencySettings({ groupId, copySources, onSaved, onCleared }: SettingsProps) {
   const { t } = useI18n();
   const [interval, setIntervalSecs] = useState<number | null>(LATENCY_DEFAULT_INTERVAL);
   const [rows, setRows] = useState<TargetRow[]>([]);
   const [loading, setLoading] = useState(true);
   const [loadFailed, setLoadFailed] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [copying, setCopying] = useState(false);
   const [clearing, setClearing] = useState(false);
   const [showErrors, setShowErrors] = useState(false);
   const [removedSaved, setRemovedSaved] = useState(false);
@@ -332,7 +342,49 @@ export default function LatencySettings({ groupId, onSaved, onCleared }: Setting
     }
   };
 
+  const copyFromGroup = async (source: LatencyCopySource) => {
+    setCopying(true);
+    try {
+      const res = await api.get<unknown, ApiEnvelope<LatencyConfig>>(
+        `/admin/groups/${source.id}/latency/config`,
+      );
+      if (res.code !== 0 || !res.data) {
+        message.error(res.message || t('latencyCopyFromGroupFailed'));
+        return;
+      }
+      // Strip source target IDs so the server creates fresh targets owned by
+      // this group when the user clicks Save (nothing is persisted until then).
+      const copied: TargetRow[] = res.data.targets.slice(0, LATENCY_MAX_TARGETS).map((tg) => {
+        nextKey.current += 1;
+        return {
+          key: `new-${nextKey.current}`,
+          name: tg.name,
+          carrier: tg.carrier,
+          kind: tg.kind,
+          host: tg.host,
+          port: tg.kind === 'icmp' ? null : tg.port,
+        };
+      });
+      setRows((cur) => {
+        if (cur.some((r) => r.id != null)) setRemovedSaved(true);
+        return copied;
+      });
+      setIntervalSecs(res.data.interval_secs);
+      setShowErrors(false);
+      message.success(
+        t('latencyCopyFromGroupLoaded')
+          .replace('{name}', source.name)
+          .replace('{count}', String(copied.length)),
+      );
+    } catch {
+      message.error(t('latencyCopyFromGroupFailed'));
+    } finally {
+      setCopying(false);
+    }
+  };
+
   const full = rows.length >= LATENCY_MAX_TARGETS;
+  const otherSources = (copySources ?? []).filter((s) => s.id !== groupId && s.targets > 0);
 
   return (
     <div data-testid="latency-settings">
@@ -395,9 +447,25 @@ export default function LatencySettings({ groupId, onSaved, onCleared }: Setting
           )}
 
           <Space size={12} wrap style={{ marginTop: 8 }}>
-            <Button icon={<PlusOutlined />} onClick={add} disabled={full}>
+            <Button icon={<PlusOutlined />} onClick={add} disabled={full || copying}>
               {t('latencyAddTarget')}
             </Button>
+            {otherSources.length > 0 ? (
+              <Dropdown
+                disabled={copying || saving}
+                menu={{
+                  items: otherSources.map((s) => ({
+                    key: String(s.id),
+                    label: `${s.name} (${s.targets})`,
+                    onClick: () => copyFromGroup(s),
+                  })),
+                }}
+              >
+                <Button icon={<CopyOutlined />} loading={copying} data-testid="latency-copy-from-group">
+                  {t('latencyCopyFromGroup')}
+                </Button>
+              </Dropdown>
+            ) : null}
             {full ? <Text type="secondary" style={{ fontSize: 12 }}>{t('latencyTargetLimit')}</Text> : null}
             {removedSaved ? <Text type="warning" style={{ fontSize: 12 }}>{t('latencyDeleteWarning')}</Text> : null}
           </Space>

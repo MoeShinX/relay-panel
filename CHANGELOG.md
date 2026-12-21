@@ -10,6 +10,33 @@ independent `v*` / `node-v*` tracks since this release).
 
 ## [Unreleased]
 
+### Added
+
+- **Rule categories**: forwarding rules now accept an optional category (trimmed,
+  up to 32 characters, case-sensitive; empty means uncategorized) across SQLite
+  (Migration 50) and PostgreSQL (revision 33). The rules page adds a Category
+  column, a category/uncategorized filter next to the group filter, AutoComplete
+  suggestions drawn from existing rules in the create/edit/batch-create forms,
+  batch set/clear category in the selection toolbar, and category preservation
+  on JSON export/import. Editing only a rule's category skips pushing
+  `config_changed` to nodes.
+- **Copy latency targets from another group**: the device-group latency monitor
+  drawer now offers a "Copy from group" menu to load another monitored group's
+  targets and probe interval into the draft before saving.
+
+### Changed
+
+- **Unnamed nodes in network monitor**: nodes without an admin label now fall
+  back to their public IP before falling back to a shortened node ID, and the
+  table cell avoids repeating the IP underneath when it is already the primary
+  label.
+
+### Fixed
+
+- **Chinese / IME input in the rules search box**: deferred URL query syncing
+  until IME composition finishes so typing with CJK input methods is no longer
+  interrupted mid-word.
+
 ## [1.3.9] - 2026-12-17
 
 Released with node-v1.3.6 (faster reconnects after the panel comes back, see

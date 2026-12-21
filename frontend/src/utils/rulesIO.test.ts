@@ -460,3 +460,27 @@ describe('parseBatchCreateRules', () => {
     expect(r.invalid.map((i) => i.line)).toEqual([2, 3, 4]);
   });
 });
+
+describe('rule category in export/import', () => {
+  it('omits category when empty and preserves trimmed case-sensitive category on round-trip', () => {
+    const uncategorized = mkRule({ name: 'plain', listen_port: 10001, category: '' });
+    const categorized = mkRule({ name: 'tagged', listen_port: 10002, category: '  HK  ' });
+    const raw = buildExportJSON([uncategorized, categorized]);
+    const parsed = JSON.parse(raw) as Record<string, unknown>[];
+    expect(parsed[0]).not.toHaveProperty('category');
+    expect(parsed[1].category).toBe('HK');
+
+    expect(validateImportEntry(parsed[0])).toBeNull();
+    expect(validateImportEntry(parsed[1])).toBeNull();
+    expect(asValidatedEntry(parsed[0]).category).toBeUndefined();
+    expect(asValidatedEntry(parsed[1]).category).toBe('HK');
+  });
+
+  it('rejects non-string or overlong category on import', () => {
+    const base = { name: 'r', listen_port: 10001, dest: ['1.2.3.4:80'] };
+    expect(validateImportEntry({ ...base, category: 123 })).toMatch(/string/);
+    expect(validateImportEntry({ ...base, category: '分'.repeat(33) })).toMatch(/32/);
+    expect(validateImportEntry({ ...base, category: '分'.repeat(32) })).toBeNull();
+    expect(validateImportEntry({ ...base, category: null })).toBeNull();
+  });
+});

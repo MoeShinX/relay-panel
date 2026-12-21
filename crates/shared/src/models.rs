@@ -128,6 +128,11 @@ pub struct ForwardRule {
     #[serde(default)]
     #[sqlx(default)]
     pub proxy_protocol_trusted: String,
+    /// Optional user-defined category tag for organizing rules (trimmed, max
+    /// `MAX_RULE_CATEGORY_LEN` Unicode chars, case-sensitive; empty = uncategorized).
+    #[serde(default)]
+    #[sqlx(default)]
+    pub category: String,
     pub config: String,
     pub traffic_used: i64,
     pub status: String,
@@ -142,6 +147,9 @@ fn default_proxy_protocol_send() -> String {
 /// Lives in shared so the panel's validation and the frontend's form hint
 /// cannot drift apart.
 pub const MIN_AUTO_RESTART_MINUTES: i32 = 5;
+
+/// Max length (in Unicode scalar values) of `ForwardRule::category`.
+pub const MAX_RULE_CATEGORY_LEN: usize = 32;
 
 /// v1.2.0: a balance top-up code.
 ///

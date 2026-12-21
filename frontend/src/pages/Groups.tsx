@@ -743,6 +743,9 @@ export default function Groups() {
           <LatencySettings
             key={latencyGroup.id}
             groupId={latencyGroup.id}
+            copySources={groups
+              .filter((g) => g.id !== latencyGroup.id && (latencyCounts.get(g.id) ?? 0) > 0)
+              .map((g) => ({ id: g.id, name: g.name, targets: latencyCounts.get(g.id) ?? 0 }))}
             onSaved={(count) => setLatencyCounts((cur) => {
               const next = new Map(cur);
               if (count > 0) next.set(latencyGroup.id, count); else next.delete(latencyGroup.id);

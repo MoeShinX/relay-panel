@@ -16,7 +16,7 @@
  * same enabled targets (host/port/enabled), for IPv4, IPv6, single-target, and
  * multi-target rules. See `rulesIO.test.ts`.
  */
-import type { ForwardRule, RuleTargetInput } from '../api/types';
+import { MAX_RULE_CATEGORY_LEN, type ForwardRule, type RuleTargetInput } from '../api/types';
 
 /** Mirror of Rules.tsx's ruleTargets(): unfold a rule's targets, falling back
  *  to the legacy target_addr/target_port pair when the targets[] array is empty. */
@@ -40,6 +40,7 @@ export interface ExportEntry {
   listen_port: number;
   name: string;
   protocol: string;
+  category?: string;
 }
 
 /** What the import box accepts for `protocol`. */
@@ -83,7 +84,14 @@ export function buildExportJSON(rules: ForwardRule[]): string {
   const simplified: ExportEntry[] = rules.filter(isExportable).map(r => {
     const targets = ruleTargets(r).filter(t => t.enabled);
     const dest = targets.map(t => formatDest(t.host, t.port));
-    return { dest, listen_port: r.listen_port, name: r.name, protocol: r.protocol };
+    const category = r.category?.trim();
+    return {
+      dest,
+      listen_port: r.listen_port,
+      name: r.name,
+      protocol: r.protocol,
+      ...(category ? { category } : {}),
+    };
   });
   return JSON.stringify(simplified);
 }
@@ -270,6 +278,7 @@ export interface ImportEntry {
   listen_port?: number;
   dest?: string[];
   protocol?: string;
+  category?: string;
 }
 
 /**
@@ -315,6 +324,13 @@ export function validateImportEntry(e: unknown): string | null {
   const protocol = e['protocol'];
   if (protocol !== undefined && !(IMPORT_PROTOCOLS as readonly unknown[]).includes(protocol))
     return `protocol must be one of ${IMPORT_PROTOCOLS.join(', ')}`;
+  // category: optional; when present (and non-null) must be a string within the char cap.
+  const category = e['category'];
+  if (category !== undefined && category !== null) {
+    if (typeof category !== 'string') return 'category must be a string';
+    if (Array.from(category.trim()).length > MAX_RULE_CATEGORY_LEN)
+      return `category must be at most ${MAX_RULE_CATEGORY_LEN} characters`;
+  }
   return null;
 }
 
@@ -324,14 +340,16 @@ export function validateImportEntry(e: unknown): string | null {
  * Centralises the `as` cast so the consuming code (handleImport) doesn't lie
  * about types in multiple places.
  */
-export function asValidatedEntry(e: unknown): { name: string; listen_port: number; dest: string[]; protocol?: ImportProtocol } {
+export function asValidatedEntry(e: unknown): { name: string; listen_port: number; dest: string[]; protocol?: ImportProtocol; category?: string } {
   // validateImportEntry already checked the runtime types; re-assert here only
   // to satisfy TS. This never throws for an entry that passed validation.
   const o = e as Record<string, unknown>;
+  const rawCategory = typeof o['category'] === 'string' ? o['category'].trim() : '';
   return {
     name: o['name'] as string,
     listen_port: o['listen_port'] as number,
     dest: o['dest'] as string[],
     protocol: o['protocol'] as ImportProtocol | undefined,
+    ...(rawCategory ? { category: rawCategory } : {}),
   };
 }

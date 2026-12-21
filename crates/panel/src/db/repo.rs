@@ -118,6 +118,8 @@ pub struct RuleUpdate<'a> {
     pub proxy_protocol_send: Option<&'a str>,
     pub proxy_protocol_accept: Option<bool>,
     pub proxy_protocol_trusted: Option<&'a str>,
+    /// Optional rule category (trimmed; empty = uncategorized). `None` leaves as is.
+    pub category: Option<&'a str>,
     /// Re-check, inside the transaction, that the owner may use the rule's
     /// inbound group when the edit resumes it or moves it to another group.
     /// Set for an owner editing their own rule; an admin's edit skips it, as
@@ -147,6 +149,7 @@ impl RuleUpdate<'_> {
             || self.max_connections.is_some()
             || self.auto_restart_minutes.is_some()
             || self.tunnel_profile_id.is_some()
+            || self.category.is_some()
     }
 }
 
@@ -475,6 +478,7 @@ pub trait RuleRepository: Send + Sync {
         tunnel_profile_id: Option<i64>,
         check_owner_authorization: bool,
         proxy_protocol: &RuleProxyProtocol,
+        category: &str,
     ) -> Result<Option<i64>, DbError>;
     /// Find (protocol, public_transport) for effective-combo validation, scoped.
     async fn find_transport_by_id(

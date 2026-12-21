@@ -72,10 +72,13 @@ export function chartPoints(series: LatencySeries[], onlyId: number | null): Cha
   return out;
 }
 
-/** What a node is called on the comparison page: its name when it has one,
- *  otherwise a shortened node id. */
-export function nodeDisplayName(n: Pick<GroupLatencyNode, 'node_id' | 'label'>): string {
-  if (n.label) return n.label;
+/** What a node is called on the comparison page: its admin label when it has
+ *  one, else its public IP, otherwise a shortened node id. */
+export function nodeDisplayName(n: Pick<GroupLatencyNode, 'node_id' | 'label'> & { public_ip?: string | null }): string {
+  const label = n.label?.trim();
+  if (label) return label;
+  const ip = n.public_ip?.trim();
+  if (ip) return ip;
   return n.node_id.length > 12 ? `${n.node_id.slice(0, 8)}…${n.node_id.slice(-3)}` : n.node_id;
 }
 

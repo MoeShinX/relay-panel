@@ -462,29 +462,33 @@ export default function GroupLatency({
       key: 'node',
       fixed: 'left' as const,
       width: 190,
-      render: (_: unknown, n: GroupLatencyNode) => (
-        <div>
-          <button
-            type="button"
-            className="rp-lat-node-link"
-            data-testid={`latency-node-${n.node_id}`}
-            onClick={() => navigate(`/nodes/${encodeURIComponent(n.node_id)}/latency`)}
-          >
-            <span>{nodeDisplayName(n)}</span>
-            <svg aria-hidden="true" width="11" height="11" viewBox="0 0 12 12" fill="none">
-              <path d="M3.5 8.5L8.5 3.5M8.5 3.5H4.5M8.5 3.5V7.5" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
-            </svg>
-          </button>
-          {n.public_ip ? <span className="rp-lat-node-ip rp-mono">{n.public_ip}</span> : null}
-          {!n.supported ? (
-            <Tooltip title={n.node_version ? `${t('latencyNodeVersion')}: v${n.node_version}` : t('latencyNodeTooOld')}>
-              <Tag color="orange" data-testid={`latency-upgrade-${n.node_id}`} style={{ marginTop: 2 }}>
-                {t('latencyGroupNeedUpgrade')}
-              </Tag>
-            </Tooltip>
-          ) : null}
-        </div>
-      ),
+      render: (_: unknown, n: GroupLatencyNode) => {
+        const displayName = nodeDisplayName(n);
+        const showSubIp = Boolean(n.public_ip && n.public_ip.trim() !== displayName);
+        return (
+          <div>
+            <button
+              type="button"
+              className="rp-lat-node-link"
+              data-testid={`latency-node-${n.node_id}`}
+              onClick={() => navigate(`/nodes/${encodeURIComponent(n.node_id)}/latency`)}
+            >
+              <span>{displayName}</span>
+              <svg aria-hidden="true" width="11" height="11" viewBox="0 0 12 12" fill="none">
+                <path d="M3.5 8.5L8.5 3.5M8.5 3.5H4.5M8.5 3.5V7.5" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
+              </svg>
+            </button>
+            {showSubIp ? <span className="rp-lat-node-ip rp-mono">{n.public_ip}</span> : null}
+            {!n.supported ? (
+              <Tooltip title={n.node_version ? `${t('latencyNodeVersion')}: v${n.node_version}` : t('latencyNodeTooOld')}>
+                <Tag color="orange" data-testid={`latency-upgrade-${n.node_id}`} style={{ marginTop: 2 }}>
+                  {t('latencyGroupNeedUpgrade')}
+                </Tag>
+              </Tooltip>
+            ) : null}
+          </div>
+        );
+      },
     },
     ...(targets.length > 1 ? [{
       title: t('latencyOverallCol'),

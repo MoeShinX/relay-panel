@@ -298,4 +298,52 @@ describe('LatencySettings', () => {
     await waitFor(() => expect(mockPut).toHaveBeenCalled());
     await waitFor(() => expect(rowFields(0).name.value).toBe('Renamed'));
   });
+
+  it('copies targets and interval from another group without carrying source target IDs', async () => {
+    mockGet.mockImplementation((url: string) => {
+      if (url === '/admin/groups/5/latency/config') {
+        return Promise.resolve(ok(config([])));
+      }
+      if (url === '/admin/groups/9/latency/config') {
+        return Promise.resolve(ok(config([
+          target(91, { group_id: 9, name: '上海电信', host: '203.0.113.1', port: 443 }),
+          target(92, { group_id: 9, name: '广东联通', carrier: 'unicom', kind: 'icmp', host: '203.0.113.2', port: null }),
+        ], 15)));
+      }
+      return Promise.resolve(ok(config([])));
+    });
+    render(
+      <I18nContext.Provider value={realT}>
+        <LatencySettings
+          groupId={5}
+          copySources={[
+            { id: 5, name: 'Self', targets: 1 },
+            { id: 9, name: 'HK-Line', targets: 2 },
+          ]}
+          onSaved={onSaved}
+        />
+      </I18nContext.Provider>,
+    );
+    await screen.findByText(zhCN.latencyNoTargetsYet);
+
+    await userEvent.click(screen.getByTestId('latency-copy-from-group'));
+    await userEvent.click(await screen.findByText('HK-Line (2)'));
+
+    await waitFor(() => expect(rowFields(0).name.value).toBe('上海电信'));
+    expect(rowFields(1).name.value).toBe('广东联通');
+    expect(screen.getByLabelText(zhCN.latencyInterval)).toHaveValue('15');
+    // Not saved yet until user clicks Save.
+    expect(mockPut).not.toHaveBeenCalled();
+
+    await clickSave();
+    await waitFor(() => expect(mockPut).toHaveBeenCalledTimes(1));
+    expect(mockPut.mock.calls[0][0]).toBe('/admin/groups/5/latency/config');
+    expect(mockPut.mock.calls[0][1]).toEqual({
+      interval_secs: 15,
+      targets: [
+        { name: '上海电信', carrier: 'telecom', kind: 'tcp', host: '203.0.113.1', port: 443 },
+        { name: '广东联通', carrier: 'unicom', kind: 'icmp', host: '203.0.113.2', port: null },
+      ],
+    });
+  });
 });
