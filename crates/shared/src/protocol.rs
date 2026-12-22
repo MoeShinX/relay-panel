@@ -1339,6 +1339,9 @@ pub struct CreateRuleRequest {
     /// line separated). Empty = any.
     #[serde(default)]
     pub proxy_protocol_trusted: String,
+    /// Optional rule category (trimmed, max 32 chars, case-sensitive; empty = uncategorized).
+    #[serde(default)]
+    pub category: String,
 }
 
 fn default_forward_mode() -> String {
@@ -1408,6 +1411,65 @@ pub struct UpdateRuleRequest {
     pub proxy_protocol_accept: Option<bool>,
     #[serde(default)]
     pub proxy_protocol_trusted: Option<String>,
+    /// Optional rule category. `None` leaves current; `Some("")` clears it.
+    #[serde(default)]
+    pub category: Option<String>,
+}
+
+impl UpdateRuleRequest {
+    /// True when this request ONLY updates `category` (all other fields are
+    /// omitted). Categories do not affect forwarding, so handlers can skip
+    /// pushing `config_changed` to nodes.
+    pub fn is_category_only(&self) -> bool {
+        let Self {
+            name,
+            listen_port,
+            protocol,
+            device_group_in,
+            device_group_out,
+            forward_mode,
+            route_mode,
+            public_transport,
+            ws_path,
+            target_addr,
+            target_port,
+            targets,
+            load_balance_strategy,
+            upload_limit_mbps,
+            download_limit_mbps,
+            tunnel_profile_id,
+            paused,
+            max_connections,
+            auto_restart_minutes,
+            proxy_protocol_send,
+            proxy_protocol_accept,
+            proxy_protocol_trusted,
+            category,
+        } = self;
+        category.is_some()
+            && name.is_none()
+            && listen_port.is_none()
+            && protocol.is_none()
+            && device_group_in.is_none()
+            && device_group_out.is_none()
+            && forward_mode.is_none()
+            && route_mode.is_none()
+            && public_transport.is_none()
+            && ws_path.is_none()
+            && target_addr.is_none()
+            && target_port.is_none()
+            && targets.is_none()
+            && load_balance_strategy.is_none()
+            && upload_limit_mbps.is_none()
+            && download_limit_mbps.is_none()
+            && tunnel_profile_id.is_none()
+            && paused.is_none()
+            && max_connections.is_none()
+            && auto_restart_minutes.is_none()
+            && proxy_protocol_send.is_none()
+            && proxy_protocol_accept.is_none()
+            && proxy_protocol_trusted.is_none()
+    }
 }
 
 // Missing field uses Default (None); an explicit JSON null means clear the
@@ -1745,6 +1807,7 @@ mod tests {
             proxy_protocol_send: "off".into(),
             proxy_protocol_accept: false,
             proxy_protocol_trusted: String::new(),
+            category: String::new(),
             config: "{}".into(),
             traffic_used: 0,
             status: "active".into(),

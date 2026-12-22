@@ -459,6 +459,7 @@ impl RuleRepository for PgRepository {
         tunnel_profile_id: Option<i64>,
         check_owner_authorization: bool,
         proxy_protocol: &crate::db::repo::RuleProxyProtocol,
+        category: &str,
     ) -> Result<Option<i64>, DbError> {
         // v1.2: atomic create. Same advisory-xact-lock + user-row FOR UPDATE +
         // conflict pre-check + quota-guarded INSERT shape as
@@ -663,6 +664,17 @@ impl RuleRepository for PgRepository {
             );
         }
 
+        if !category.is_empty() {
+            try_!(
+                tx,
+                sqlx::query("UPDATE forward_rules SET category = $1 WHERE id = $2")
+                    .bind(category)
+                    .bind(rule_id)
+                    .execute(&mut *tx)
+                    .await
+            );
+        }
+
         tx.commit().await?;
         Ok(Some(rule_id))
     }
@@ -790,6 +802,9 @@ impl RuleRepository for PgRepository {
         }
         if u.proxy_protocol_trusted.is_some() {
             sets.push("proxy_protocol_trusted = ");
+        }
+        if u.category.is_some() {
+            sets.push("category = ");
         }
         if sets.is_empty() && u.targets.is_none() {
             return Ok(0);
@@ -968,6 +983,9 @@ impl RuleRepository for PgRepository {
                 q = q.bind(v);
             }
             if let Some(v) = u.proxy_protocol_trusted {
+                q = q.bind(v);
+            }
+            if let Some(v) = u.category {
                 q = q.bind(v);
             }
             q.bind(id).execute(&mut *tx).await?;

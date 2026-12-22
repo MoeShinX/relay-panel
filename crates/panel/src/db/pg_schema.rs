@@ -148,6 +148,9 @@ CREATE TABLE IF NOT EXISTS forward_rules (
     proxy_protocol_send TEXT NOT NULL DEFAULT 'off',
     proxy_protocol_accept BOOLEAN NOT NULL DEFAULT FALSE,
     proxy_protocol_trusted TEXT NOT NULL DEFAULT '',
+    -- Optional rule category for grouping/filtering (empty = uncategorized).
+    -- Mirrors SQLite Migration 50.
+    category TEXT NOT NULL DEFAULT '',
     config TEXT NOT NULL DEFAULT '{}',
     traffic_used BIGINT NOT NULL DEFAULT 0,
     status TEXT NOT NULL DEFAULT 'active',
@@ -450,7 +453,7 @@ INSERT INTO schema_version (version) VALUES (1) ON CONFLICT (version) DO NOTHING
 /// The schema revision this build's baseline `PG_SCHEMA_SQL` represents. When a
 /// future release adds a column/table, bump this and add a matching arm in
 /// `run_pg_migrations`. `apply_pg_schema` seeds `schema_version` with revision 1.
-pub const PG_SCHEMA_VERSION: i32 = 32;
+pub const PG_SCHEMA_VERSION: i32 = 33;
 
 /// Apply PG_SCHEMA_SQL to a pool. PostgreSQL's prepared-statement protocol
 /// rejects multi-statement strings ("cannot insert multiple commands into a
@@ -1666,6 +1669,24 @@ pub async fn run_pg_migrations(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
         .await?;
         tx.commit().await?;
         tracing::info!("PG migration 32: latency retransmit columns present");
+    }
+
+    // Revision 33: forward_rules.category. Mirrors SQLite Migration 50;
+    // empty string = uncategorized, no index.
+    if current < 33 {
+        let mut tx = pool.begin().await?;
+        sqlx::query(
+            "ALTER TABLE forward_rules ADD COLUMN IF NOT EXISTS category TEXT NOT NULL DEFAULT ''",
+        )
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "INSERT INTO schema_version (version) VALUES (33) ON CONFLICT (version) DO NOTHING",
+        )
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        tracing::info!("PG migration 33: forward_rules.category column present");
     }
 
     Ok(())

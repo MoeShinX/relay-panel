@@ -102,7 +102,7 @@ export const zhCN = {
 
   // Rules page
   addRule: '新增规则',
-  searchRulePlaceholder: '搜索名称 / 端口 / 目标',
+  searchRulePlaceholder: '搜索名称 / 分类 / 端口 / 目标',
   listenIp: '监听 IP',
   listenPort: '监听端口',
   notConfigured: '未配置',
@@ -1133,6 +1133,18 @@ export const zhCN = {
   seriesPickMax: '最多同时显示 10 条',
   seriesPickAuto: '已自动选出最需要关注的 10 条',
   seriesPickCount: '已显示 {shown}/{total}',
+  category: '分类',
+  uncategorized: '未分类',
+  filterByCategory: '按分类筛选',
+  categoryPlaceholder: '选择已有或输入新分类（可选）',
+  categoryTooLong: '分类最多 {max} 个字符',
+  batchSetCategory: '设置分类',
+  batchSetCategoryTitle: '为已选 {count} 条规则设置分类',
+  batchSetCategoryHint: '可选择已有分类或输入新分类；留空保存将清空分类（设为未分类）。',
+  batchSetCategorySuccess: '已更新 {count} 条规则的分类',
+  latencyCopyFromGroup: '从其他分组复制',
+  latencyCopyFromGroupLoaded: '已从「{name}」复制 {count} 个目标，点击保存生效',
+  latencyCopyFromGroupFailed: '读取分组监控配置失败',
 };
 
 export type Dict = typeof zhCN;

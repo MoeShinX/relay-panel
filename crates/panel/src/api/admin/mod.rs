@@ -1387,6 +1387,7 @@ mod tests {
             proxy_protocol_send: Default::default(),
             proxy_protocol_accept: false,
             proxy_protocol_trusted: String::new(),
+            category: String::new(),
         }
     }
 
@@ -2549,6 +2550,7 @@ mod tests {
             proxy_protocol_send: Default::default(),
             proxy_protocol_accept: false,
             proxy_protocol_trusted: String::new(),
+            category: String::new(),
         }
     }
 
@@ -4176,5 +4178,102 @@ mod tests {
             state.db.get("geoip:203.0.113.10").await.unwrap().is_none(),
             "GeoIP cache must be deleted once the last node using it is removed"
         );
+    }
+
+    #[tokio::test]
+    async fn rule_category_normalizes_and_category_only_update_skips_node_broadcast() {
+        let (state, pool) = test_state().await;
+        add_group(&pool, 20, 1, "shared-in").await;
+
+        // Create with padded category -> trimmed; case kept.
+        let mut req1 = rule_req("r1", 21000, 20, None);
+        req1.category = "  HK  ".into();
+        let Json(resp) = create_rule(auth(1, true), State(state.clone()), Json(req1)).await;
+        assert_eq!(resp.code, 0, "{}", resp.message);
+
+        // Distinct case is stored distinctly.
+        let mut req2 = rule_req("r2", 21001, 20, None);
+        req2.category = "hk".into();
+        let Json(resp) = create_rule(auth(1, true), State(state.clone()), Json(req2)).await;
+        assert_eq!(resp.code, 0, "{}", resp.message);
+
+        // Over 32 chars is rejected with 400.
+        let mut req_long = rule_req("r3", 21002, 20, None);
+        req_long.category = "a".repeat(33);
+        let Json(resp) = create_rule(auth(1, true), State(state.clone()), Json(req_long)).await;
+        assert_eq!(resp.code, 400, "{}", resp.message);
+
+        let rules = state
+            .db
+            .list_rules(&crate::db::repo::ResourceScope::All)
+            .await
+            .unwrap();
+        assert_eq!(rules.len(), 2);
+        assert_eq!(rules[0].category, "HK");
+        assert_eq!(rules[1].category, "hk");
+        let rule_id = rules[0].id;
+
+        // Category-only update skips node config_changed notification.
+        expect_broadcasts(&state, 0, async {
+            let Json(resp) = update_rule(
+                auth(1, true),
+                State(state.clone()),
+                Path(rule_id),
+                Json(UpdateRuleRequest {
+                    category: Some("  JP  ".into()),
+                    ..Default::default()
+                }),
+            )
+            .await;
+            assert_eq!(resp.code, 0, "{}", resp.message);
+        })
+        .await;
+        let updated = state
+            .db
+            .find_rule_by_id(rule_id, &crate::db::repo::ResourceScope::All)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated.category, "JP");
+
+        // Clearing category to whitespace-only also skips node notification.
+        expect_broadcasts(&state, 0, async {
+            let Json(resp) = update_rule(
+                auth(1, true),
+                State(state.clone()),
+                Path(rule_id),
+                Json(UpdateRuleRequest {
+                    category: Some("   ".into()),
+                    ..Default::default()
+                }),
+            )
+            .await;
+            assert_eq!(resp.code, 0, "{}", resp.message);
+        })
+        .await;
+        let cleared = state
+            .db
+            .find_rule_by_id(rule_id, &crate::db::repo::ResourceScope::All)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(cleared.category, "");
+
+        // Updating category together with a real field still notifies nodes.
+        expect_broadcasts(&state, 1, async {
+            let Json(resp) = update_rule(
+                auth(1, true),
+                State(state.clone()),
+                Path(rule_id),
+                Json(UpdateRuleRequest {
+                    category: Some("SG".into()),
+                    paused: Some(true),
+                    ..Default::default()
+                }),
+            )
+            .await;
+            assert_eq!(resp.code, 0, "{}", resp.message);
+        })
+        .await;
     }
 }

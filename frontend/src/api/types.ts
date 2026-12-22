@@ -92,6 +92,8 @@ export interface ForwardRule {
   proxy_protocol_accept?: boolean;
   /** v1.2.15: IPs/CIDRs allowed to send that header, comma separated; empty = any. */
   proxy_protocol_trusted?: string;
+  /** Optional rule category (trimmed, max 32 chars, case-sensitive; empty = uncategorized). */
+  category?: string;
   config: string;
   traffic_used: number;
   status: string;
@@ -314,6 +316,10 @@ export const MAX_REDEEM_BATCH = 1000;
  *  relay_shared::models::MIN_AUTO_RESTART_MINUTES — the backend rejects
  *  anything between 1 and this, so the form must not offer it. */
 export const MIN_AUTO_RESTART_MINUTES = 5;
+
+/** Max length (in Unicode characters) of ForwardRule.category. Mirrors
+ *  relay_shared::models::MAX_RULE_CATEGORY_LEN. */
+export const MAX_RULE_CATEGORY_LEN = 32;
 
 /** v1.2.0: one node's outcome in a restart response. */
 export interface NodeRestartStatus {

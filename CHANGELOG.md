@@ -10,6 +10,37 @@ independent `v*` / `node-v*` tracks since this release).
 
 ## [Unreleased]
 
+### Added
+
+- **Rule categories**: give each forwarding rule an optional category (up to 32
+  characters; "HK" and "hk" are different) to sort rules by site, purpose or
+  anything else. My Rules has a new Category column and a category filter next
+  to the group filter, including "Uncategorized"; the search box matches
+  categories too. Pick an existing category or type a new one when creating or
+  editing a rule, in Batch create (one category for the whole batch), or for
+  many selected rules at once with the new *Set category* button (leave it
+  empty to clear). Copying a rule keeps its category, and export / import carry
+  it (files exported before this version still import). Changing only a
+  category does not make nodes re-fetch their config. Panel update only; nodes
+  are unaffected.
+- **Copy latency targets from another group**: the latency monitor settings of
+  a device group have a *Copy from group* button that fills in the targets and
+  probe interval of another monitored group, so a set of 12 targets no longer
+  has to be typed again for every group. Nothing is saved until you click Save.
+
+### Changed
+
+- **Nodes without a name in Network Monitor** show their public IP instead of a
+  shortened node ID (the ID is only used when the node has no IP either), so
+  you can tell which machine is which. Give a node a name under Device Groups
+  to show that instead.
+
+### Fixed
+
+- **Chinese (and other IME) input in the My Rules search box**: typing with an
+  input method kept getting interrupted, so only pasted text worked. The box no
+  longer reacts until a word is finished.
+
 ## [1.3.9] - 2026-12-17
 
 Released with node-v1.3.6 (faster reconnects after the panel comes back, see

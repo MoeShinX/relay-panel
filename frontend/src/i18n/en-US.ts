@@ -103,7 +103,7 @@ export const enUS: Dict = {
 
   // Rules page
   addRule: 'Add Rule',
-  searchRulePlaceholder: 'Search name / port / target',
+  searchRulePlaceholder: 'Search name / category / port / target',
   listenIp: 'Listen IP',
   listenPort: 'Listen Port',
   notConfigured: 'Not configured',
@@ -1135,4 +1135,16 @@ export const enUS: Dict = {
   seriesPickMax: 'Up to 10 lines at once',
   seriesPickAuto: 'Showing the 10 that need attention most',
   seriesPickCount: 'Showing {shown}/{total}',
+  category: 'Category',
+  uncategorized: 'Uncategorized',
+  filterByCategory: 'Filter by category',
+  categoryPlaceholder: 'Pick or type a category (optional)',
+  categoryTooLong: 'Category can be at most {max} characters',
+  batchSetCategory: 'Set category',
+  batchSetCategoryTitle: 'Set category for {count} selected rule(s)',
+  batchSetCategoryHint: 'Pick an existing category or type a new one; leave empty to clear (uncategorized).',
+  batchSetCategorySuccess: 'Updated category for {count} rule(s)',
+  latencyCopyFromGroup: 'Copy from group',
+  latencyCopyFromGroupLoaded: 'Copied {count} target(s) from "{name}"; click Save to apply',
+  latencyCopyFromGroupFailed: 'Failed to load targets from that group',
 };

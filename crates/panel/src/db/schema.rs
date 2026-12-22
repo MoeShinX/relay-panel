@@ -188,6 +188,8 @@ CREATE TABLE IF NOT EXISTS forward_rules (
     proxy_protocol_send TEXT NOT NULL DEFAULT 'off',
     proxy_protocol_accept INTEGER NOT NULL DEFAULT 0,
     proxy_protocol_trusted TEXT NOT NULL DEFAULT '',
+    -- Optional rule category for grouping/filtering (empty = uncategorized).
+    category TEXT NOT NULL DEFAULT '',
     config TEXT NOT NULL DEFAULT '{}',
     traffic_used INTEGER NOT NULL DEFAULT 0,
     status TEXT NOT NULL DEFAULT 'active',
@@ -2018,6 +2020,18 @@ pub async fn run_migrations(pool: &sqlx::SqlitePool) -> Result<(), sqlx::Error> 
     }
     tracing::info!("Migration 49: latency retransmit columns present");
 
+    // ── Migration 50: forward_rules.category ──
+    // Optional user-defined category string (empty = uncategorized). No index:
+    // rule lists are loaded per owner and filtered client-side.
+    add_column_if_missing(
+        pool,
+        "forward_rules",
+        "category",
+        "TEXT NOT NULL DEFAULT ''",
+    )
+    .await?;
+    tracing::info!("Migration 50: forward_rules.category column present");
+
     Ok(())
 }
 
@@ -3101,5 +3115,48 @@ mod tests {
                 "{table}.{column}"
             );
         }
+        assert!(column_exists(&pool, "forward_rules", "category").await);
+    }
+
+    /// Migration 50: databases created before `forward_rules.category` get the
+    /// column defaulting to '' (uncategorized), with existing rows preserved.
+    #[tokio::test]
+    async fn migration_50_adds_rule_category() {
+        let pool = fresh_pool().await;
+        sqlx::query("ALTER TABLE forward_rules DROP COLUMN category")
+            .execute(&pool)
+            .await
+            .expect("drop column");
+        assert!(!column_exists(&pool, "forward_rules", "category").await);
+        sqlx::query(
+            "INSERT INTO device_groups (id, name, group_type, token, uid) VALUES (1, 'g1', 'in', 'tok', 1)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO forward_rules (id, name, uid, listen_port, device_group_in, target_addr, target_port)
+             VALUES (1, 'legacy', 1, 10000, 1, '1.1.1.1', 80)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        sqlx::query(SCHEMA_SQL)
+            .execute(&pool)
+            .await
+            .expect("baseline on an old database");
+        run_migrations(&pool).await.expect("migrate old database");
+        assert!(column_exists(&pool, "forward_rules", "category").await);
+
+        let (cat,): (String,) = sqlx::query_as("SELECT category FROM forward_rules WHERE id = 1")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(cat, "", "existing rule defaults to uncategorized");
+
+        // Idempotent re-run.
+        run_migrations(&pool).await.expect("re-run migrations");
+        assert!(column_exists(&pool, "forward_rules", "category").await);
     }
 }

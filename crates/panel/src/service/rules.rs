@@ -86,6 +86,20 @@ pub fn is_plausible_target_host(host: &str) -> bool {
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':'))
 }
 
+/// Normalize a rule category: trim leading/trailing whitespace, enforce the
+/// `MAX_RULE_CATEGORY_LEN` Unicode-char cap, and keep case intact (`HK` != `hk`).
+/// Empty / whitespace-only input normalizes to `""` (uncategorized).
+pub fn normalize_rule_category(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.chars().count() > relay_shared::models::MAX_RULE_CATEGORY_LEN {
+        return Err(format!(
+            "分类最多 {} 个字符",
+            relay_shared::models::MAX_RULE_CATEGORY_LEN
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
 /// Parse a host the way glibc `inet_aton` does, so the shorthand forms that
 /// `getaddrinfo` accepts (`127.1`, `2130706433`, `0x7f000001`, `0177.0.0.1`,
 /// `017700000001`) are recognised. 1 to 4 dot-separated parts, each decimal,
@@ -749,6 +763,8 @@ pub async fn create_rule(
         )));
     }
 
+    let category = normalize_rule_category(&req.category).map_err(CreateRuleError::BadRequest)?;
+
     let proxy_protocol = validate_proxy_protocol(
         db,
         protocol_str,
@@ -811,6 +827,7 @@ pub async fn create_rule(
                 // does not check it either.
                 !caller_admin,
                 &proxy_protocol,
+                &category,
             )
             .await
         {
@@ -986,10 +1003,16 @@ pub async fn update_rule(
         || req.paused.is_some()
         || req.proxy_protocol_send.is_some()
         || req.proxy_protocol_accept.is_some()
-        || req.proxy_protocol_trusted.is_some();
+        || req.proxy_protocol_trusted.is_some()
+        || req.category.is_some();
     if !has_field {
         return Err(UpdateRuleError::BadRequest("No fields to update".into()));
     }
+
+    let normalized_category = match req.category.as_deref() {
+        Some(raw) => Some(normalize_rule_category(raw).map_err(UpdateRuleError::BadRequest)?),
+        None => None,
+    };
 
     let normalized_targets = if let Some(targets) = req.targets.clone() {
         let legacy_host = req.target_addr.as_deref().unwrap_or("127.0.0.1");
@@ -1273,6 +1296,7 @@ pub async fn update_rule(
         proxy_protocol_send: proxy_protocol.as_ref().map(|p| p.send.as_str()),
         proxy_protocol_accept: proxy_protocol.as_ref().map(|p| p.accept),
         proxy_protocol_trusted: proxy_protocol.as_ref().map(|p| p.trusted.as_str()),
+        category: normalized_category.as_deref(),
         tunnel_profile_id: req.tunnel_profile_id,
         // An owner editing their own rule (an Owner scope) is re-checked
         // against their device-group authorization inside the transaction;
@@ -1848,5 +1872,25 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(rules, vec![(1, 1), (2, 2), (3, 2)]);
+    }
+
+    #[test]
+    fn normalize_rule_category_trims_bounds_and_keeps_case() {
+        assert_eq!(normalize_rule_category("").unwrap(), "");
+        assert_eq!(normalize_rule_category("   \t\n ").unwrap(), "");
+        assert_eq!(normalize_rule_category("  HK  ").unwrap(), "HK");
+        assert_eq!(normalize_rule_category("  hk  ").unwrap(), "hk");
+        assert_ne!(
+            normalize_rule_category("HK").unwrap(),
+            normalize_rule_category("hk").unwrap()
+        );
+        // 32 Unicode characters (including CJK) allowed; 33 rejected.
+        let ok32 = "分".repeat(32);
+        assert_eq!(
+            normalize_rule_category(&format!("  {ok32}  ")).unwrap(),
+            ok32
+        );
+        let too_long = "分".repeat(33);
+        assert!(normalize_rule_category(&too_long).is_err());
     }
 }
