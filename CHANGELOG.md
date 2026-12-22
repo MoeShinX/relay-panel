@@ -10,6 +10,11 @@ independent `v*` / `node-v*` tracks since this release).
 
 ## [Unreleased]
 
+## [1.3.10] - 2026-12-22
+
+Panel only: nodes stay on node-v1.3.6. The config protocol is unchanged; the
+database adds a `category` column automatically on startup.
+
 ### Added
 
 - **Rule categories**: give each forwarding rule an optional category (up to 32
